@@ -564,6 +564,14 @@ _PAGE = r"""<!doctype html>
       #modelPane progress { width:100%; height:0.5rem; }
       #modelPane #mWarn:empty { display:none; }
       #mPulls .mname { white-space:normal; }
+      #mBrowse .mdesc { font-size:var(--fs-xs); color:var(--muted, inherit);
+        white-space:normal; }
+      #mBrowse .mtags { padding-left:0.8rem; }
+      #mBrowse .mtags .mname { white-space:normal; overflow-wrap:anywhere; }
+      #mBrowse .mtext > a { font-size:var(--fs-xs); }
+      #mBrowse .fit-fits { color:var(--ok, #2e7d32); }
+      #mBrowse .fit-tight { color:var(--warn, #b26a00); }
+      #mBrowse .fit-too { color:var(--danger, #c0392b); }
       /* On a phone the header has no room to spare, and with history on the
          same panel is one tap further in, behind ☰. With history off there is
          no ☰, so the shortcut stays. */
@@ -972,6 +980,18 @@ _PAGE = r"""<!doctype html>
         <p class="hint">Names are as on <a href="https://ollama.com/library"
           target="_blank" rel="noopener noreferrer">ollama.com/library</a>.</p>
         <div id="mPulls"></div>
+        <div class="searchhead">Browse</div>
+        <div class="mpull">
+          <select id="mSource" aria-label="Where to look">
+            <option value="ollama">Ollama library</option>
+            <option value="hf">Hugging Face</option>
+          </select>
+          <input id="mQuery" placeholder="search, e.g. qwen" autocomplete="off"
+                 autocapitalize="off" spellcheck="false" maxlength="100">
+          <button id="mSearch" type="button">Search</button>
+        </div>
+        <p class="hint" id="mBrowseHint"></p>
+        <div id="mBrowse"></div>
         <div class="searchhead">Installed</div>
         <div id="mInstalled"></div>
       </div>
@@ -4930,6 +4950,99 @@ _PAGE = r"""<!doctype html>
         }
         await refreshModelPane();
       }
+
+      // Browse: what the Ollama library or Hugging Face has, fetched by the
+      // server. Picking a size fills the Download box and starts it.
+      const mBrowseEl = document.getElementById("mBrowse");
+      const mBrowseHint = document.getElementById("mBrowseHint");
+      const mQueryEl = document.getElementById("mQuery");
+      const mSourceEl = document.getElementById("mSource");
+      const FIT_TEXT = { "fits": "fits in GPU", "tight": "tight — little room for context",
+                         "too big": "bigger than the GPU — part runs in RAM, slower" };
+
+      function browseLink(href, text) {
+        const a = document.createElement("a");
+        a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer";
+        a.textContent = text;
+        return a;
+      }
+
+      async function browseModels() {
+        const source = mSourceEl.value;
+        mBrowseEl.innerHTML = "";
+        mBrowseHint.textContent = "Looking…";
+        let data = {};
+        try {
+          const resp = await fetch("api/models/catalog?source=" + encodeURIComponent(source)
+                                   + "&q=" + encodeURIComponent(mQueryEl.value.trim()));
+          data = await resp.json().catch(() => ({}));
+        } catch (e) { data = { error: "Could not reach the server." }; }
+        const results = data.results || [];
+        mBrowseHint.textContent = "";
+        if (data.error || !results.length) {
+          mBrowseHint.textContent = (data.error || "Nothing found.") + " ";
+          if (data.link) mBrowseHint.appendChild(browseLink(data.link, "Look on the site"));
+          return;
+        }
+        mBrowseHint.textContent = results.length + " from " + (data.label || source)
+          + ". Tap Sizes to see what each version needs.";
+        for (const m of results) {
+          const meta = [m.capabilities.join(", "), m.sizes.join(" "),
+                        m.pulls, m.updated].filter(Boolean).join(" · ");
+          const row = modelRow(m.name, meta, null, [
+            ["Sizes", "Show the versions you can download", (btn) => browseTags(source, m, row, btn)],
+          ]);
+          if (m.description) {
+            const d = document.createElement("span");
+            d.className = "mdesc"; d.textContent = m.description;
+            row.querySelector(".mtext").appendChild(d);
+          }
+          row.querySelector(".mtext").appendChild(browseLink(m.url, "page ↗"));
+          mBrowseEl.appendChild(row);
+        }
+      }
+
+      async function browseTags(source, m, row, btn) {
+        if (row.tagsEl) { row.tagsEl.remove(); row.tagsEl = null; return; }
+        btn.disabled = true;
+        const box = document.createElement("div");
+        box.className = "mtags";
+        row.after(box);
+        row.tagsEl = box;
+        let data = {};
+        try {
+          const resp = await fetch("api/models/catalog/tags?source=" + encodeURIComponent(source)
+                                   + "&name=" + encodeURIComponent(m.name));
+          data = await resp.json().catch(() => ({}));
+        } catch (e) { data = { error: "Could not reach the server." }; }
+        btn.disabled = false;
+        const tags = data.tags || [];
+        if (data.error || !tags.length) {
+          const p = document.createElement("p");
+          p.className = "hint";
+          p.textContent = (data.error || "No downloadable versions found.") + " ";
+          p.appendChild(browseLink(m.url, "Look on the site"));
+          box.appendChild(p);
+          return;
+        }
+        for (const t of tags) {
+          const meta = [t.size, t.context ? t.context + " context" : ""].filter(Boolean).join(" · ");
+          const tagRow = modelRow(t.name, meta, null, [
+            ["Download", "Download " + t.name, () => { mNameEl.value = t.name; pullModel(); }],
+          ]);
+          if (t.fit) {
+            const f = document.createElement("span");
+            f.className = "convo-meta fit-" + t.fit.split(" ")[0];
+            f.textContent = FIT_TEXT[t.fit] || t.fit;
+            tagRow.querySelector(".mtext").appendChild(f);
+          }
+          tagRow.querySelector("button").disabled = !canManage;
+          box.appendChild(tagRow);
+        }
+      }
+
+      document.getElementById("mSearch").addEventListener("click", browseModels);
+      mQueryEl.addEventListener("keydown", (e) => { if (e.key === "Enter") browseModels(); });
 
       document.getElementById("mPull").addEventListener("click", pullModel);
       mNameEl.addEventListener("keydown", (e) => { if (e.key === "Enter") pullModel(); });
