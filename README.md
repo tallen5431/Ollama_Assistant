@@ -163,6 +163,7 @@ All settings are environment variables (the server manager injects them):
 | `WEB_CACHE_MINUTES` | `120`                       | How long a fetched page and its distillation are reused. Search results are kept a quarter as long. `0` turns it off |
 | `OLLAMA_NUM_CTX`    | `8192`                      | Context window requested when web context is attached |
 | `MODEL_ADMIN`       | `auto`                      | Who may download, delete and unload models from the **Models** panel. `auto`: anyone once Basic Auth is on, otherwise only this machine, the LAN and the tailnet. `on`: anyone who can reach the app. `off`: nobody — the panel only shows what is there |
+| `GPU_MEMORY_GB`     | *(unset)*                   | The GPU's memory in GB, so **Browse** can say whether each download fits (24 for a 3090 Ti). Unset shows sizes without a verdict |
 | `CHAT_AUTH_USER` / `CHAT_AUTH_PASSWORD` | *(unset)* | Enable HTTP Basic Auth (or use `CHAT_AUTH=user:password`). Both halves are needed — with only one set, auth stays **off**, and the startup banner says so rather than leaving you to assume otherwise |
 | `CHAT_AUTH_REALM`   | `Ollama Chat`               | Name the browser shows in its password prompt. Only read when Basic Auth is on |
 | `VOSK_MODEL`        | `en-us`                     | Default Vosk language id (e.g. `es`, `fr`, `de`) |
@@ -1163,6 +1164,19 @@ the desktop without a terminal on it:
   download carries on if the page is closed or the phone sleeps — reopen the
   panel to see where it has got to. Finished models appear in the model picker
   straight away.
+- **Browse** — search the [Ollama library](https://ollama.com/library) or
+  GGUF models on [Hugging Face](https://huggingface.co/models?library=gguf)
+  without leaving the app. Each result shows what it can do, its sizes and how
+  popular it is; **Sizes** lists every version you can download with its file
+  size and context length, and **Download** starts it. Hugging Face models are
+  pulled as `hf.co/<user>/<repo>:<quant>`, which Ollama understands directly —
+  that is where new models and fine-tunes appear first, often days before the
+  library has them. Set `GPU_MEMORY_GB` (24 for a 3090 Ti) and each version
+  also says whether it fits in the GPU, is tight, or will spill into RAM.
+  The server does the fetching, and keeps answers for an hour. ollama.com has
+  no API, so its pages are read as HTML; if they change and nothing can be
+  read, the panel says so and links to the site instead of showing an empty
+  list.
 - **Installed** — size, parameters and quantisation, which ones can see images,
   and what this app uses each one for (*used as: default answer, search
   planner*). **Use** switches the conversation to it. **✕** deletes it from disk
@@ -2120,6 +2134,8 @@ settings also appear in `/api/health` as `version` and `settings`.
 | `GET /api/health`    | JSON status (Ollama host and whether it answers, default model, auth + voice on/off, and `search_backend` — the SearXNG URL this process actually has, or `"duckduckgo"`) |
 | `GET /api/models`    | Installed models (proxy to Ollama `/api/tags`) |
 | `GET /api/models/status` | What is loaded (`/api/ps`), what each configured model is used for, downloads under way, and whether this visitor may change anything |
+| `GET /api/models/catalog` | Search what can be downloaded — `?source=ollama\|hf&q=…` |
+| `GET /api/models/catalog/tags` | Downloadable versions of one result, with sizes and whether they fit — `?source=&name=` |
 | `POST /api/models/pull` | Download a model — body `{ "name" }`. Streams NDJSON progress, then `{"done": true}` or `{"error"}`; carries on if the client leaves |
 | `POST /api/models/delete` | Remove a model from disk — body `{ "name" }` |
 | `POST /api/models/unload` | Free a model's memory now — body `{ "name" }`, or `{ "all": true }` |

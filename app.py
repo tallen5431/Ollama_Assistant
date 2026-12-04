@@ -38,6 +38,7 @@ from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import authz
+import catalog
 import records
 import store
 import fields
@@ -55,6 +56,7 @@ from config import (
     get_image_turns,
     get_keep_alive,
     get_max_body_bytes,
+    get_gpu_memory_gb,
     get_model_admin,
     get_num_ctx,
     get_ollama_base,
@@ -536,6 +538,48 @@ def api_models_unload() -> Any:
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 502
     return jsonify({"ok": True, "unloaded": [name]})
+
+
+@app.route("/api/models/catalog", methods=["GET"])
+def api_models_catalog() -> Any:
+    """Search what can be downloaded: ``?source=ollama|hf&q=...``.
+
+    Behind the same check as downloading: it makes the server fetch from the
+    internet, and the list is only useful to someone who may download.
+    """
+    allowed, why = _may_manage_models()
+    if not allowed:
+        return jsonify({"error": why}), 403
+    source = request.args.get("source", "ollama")
+    if source not in catalog.SOURCES:
+        return jsonify({"error": f"Unknown source: {source[:20]!r}"}), 400
+    label, link = catalog.SOURCES[source][:2]
+    try:
+        results = catalog.search(source, request.args.get("q", ""))
+    except catalog.CatalogError as exc:
+        return jsonify({"source": source, "label": label, "link": link, "results": [],
+                        "error": f"{label}: {exc}"}), 502
+    return jsonify({"source": source, "label": label, "link": link, "results": results})
+
+
+@app.route("/api/models/catalog/tags", methods=["GET"])
+def api_models_catalog_tags() -> Any:
+    """The downloadable versions of one model, with sizes: ``?source=&name=``."""
+    allowed, why = _may_manage_models()
+    if not allowed:
+        return jsonify({"error": why}), 403
+    source = request.args.get("source", "ollama")
+    name = request.args.get("name", "").strip()
+    if source not in catalog.SOURCES or not ollama_client.valid_model_name(name):
+        return jsonify({"error": "Pick a model from the list"}), 400
+    try:
+        found = catalog.tags(source, name)
+    except catalog.CatalogError as exc:
+        return jsonify({"tags": [], "error": str(exc)}), 502
+    gpu = get_gpu_memory_gb()
+    for tag in found:
+        tag["fit"] = catalog.fit(tag.get("bytes") or 0, gpu)
+    return jsonify({"tags": found, "gpu_gb": gpu})
 
 
 @app.route("/api/models", methods=["GET"])

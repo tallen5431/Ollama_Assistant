@@ -279,6 +279,18 @@ def get_model_admin() -> str:
     return value if value in ("auto", "on", "off") else "auto"
 
 
+def get_gpu_memory_gb() -> float:
+    """The GPU's memory in GB, so Browse can say whether a download fits.
+
+    Ollama does not report the card's total, only what is loaded. Unset or 0
+    shows sizes without a verdict. A 3090 Ti is 24.
+    """
+    try:
+        return max(0.0, float(os.getenv("GPU_MEMORY_GB", "0") or 0))
+    except ValueError:
+        return 0.0
+
+
 def get_web_search_rounds() -> int:
     """How many extra searches a turn may run when the pages fall short.
 
