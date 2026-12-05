@@ -568,6 +568,29 @@ _PAGE = r"""<!doctype html>
         gap:0.3rem 0.5rem; align-items:center; padding:0.2rem 0.45rem; }
       #mRoles select { min-width:0; width:100%; }
       #mRoles label { font-size:var(--fs-sm); }
+      #modelPane .mcheck { display:flex; gap:0.4rem; align-items:center;
+        font-size:var(--fs-sm); padding:0.2rem 0.45rem; }
+      #modelPane .searchhead .convo-act { float:right; text-transform:none;
+        letter-spacing:normal; font-weight:normal; }
+      #modelPane #mUpdateNote:empty, #modelPane #mPreloadNote:empty { display:none; }
+      .mcompare { display:flex; flex-direction:column; gap:0.35rem; padding:0 0.45rem; }
+      .mcompare select { flex:1 1 0; min-width:0; }
+      .mcompare > * { flex-shrink:0; }
+      /* Not the composer: the page-wide textarea rule puts it first (order:-1)
+         and lets it grow to fill the column. */
+      .mcompare textarea { order:0; flex:none; width:100%; box-sizing:border-box;
+        resize:vertical; min-height:4.5rem; max-height:14rem; font-size:var(--fs-sm);
+        background:var(--surface2); border:1px solid var(--border);
+        border-radius:var(--r1); padding:0.45rem 0.55rem; }
+      .mcompare button#mCmpGo { align-self:flex-start; }
+      .mcmp { border:1px solid var(--border, #8884); border-radius:var(--r1, 6px);
+        padding:0.45rem 0.55rem; margin-top:0.35rem; }
+      .mcmp .mcmp-head { display:flex; justify-content:space-between; gap:0.5rem;
+        font-size:var(--fs-sm); font-weight:600; }
+      .mcmp .mcmp-stats { font-size:var(--fs-xs); color:var(--faint); }
+      .mcmp .mcmp-text { white-space:pre-wrap; font-size:var(--fs-sm); margin-top:0.3rem;
+        max-height:22rem; overflow-y:auto; overflow-wrap:anywhere; }
+      .mcmp .mcmp-best { color:var(--ok, #2e7d32); }
       #mRoles .mwhy { grid-column:1 / -1; font-size:var(--fs-xs); color:var(--faint); }
       #mBrowse .mdesc { font-size:var(--fs-xs); color:var(--muted, inherit);
         white-space:normal; }
@@ -985,6 +1008,9 @@ _PAGE = r"""<!doctype html>
         <button id="mFree" type="button" hidden>Free all GPU memory</button>
         <div class="searchhead">Jobs</div>
         <div id="mRoles"></div>
+        <label class="mcheck"><input type="checkbox" id="mPreload">
+          Load the chosen model as soon as this page opens</label>
+        <p class="hint" id="mPreloadNote"></p>
         <div class="searchhead">Download a model</div>
         <div class="mpull">
           <input id="mName" placeholder="e.g. qwen3:4b" autocomplete="off"
@@ -1007,8 +1033,24 @@ _PAGE = r"""<!doctype html>
         </div>
         <p class="hint" id="mBrowseHint"></p>
         <div id="mBrowse"></div>
-        <div class="searchhead">Installed</div>
+        <div class="searchhead">Installed
+          <button id="mUpdateAll" class="convo-act" type="button"
+                  title="Download newer versions of every installed model">⟳ Update all</button></div>
+        <p class="hint" id="mUpdateNote"></p>
         <div id="mInstalled"></div>
+        <div class="searchhead">Compare</div>
+        <div class="mcompare">
+          <div class="mpull">
+            <select id="mCmpA" aria-label="First model"></select>
+            <select id="mCmpB" aria-label="Second model"></select>
+          </div>
+          <textarea id="mCmpPrompt" rows="3" maxlength="8000"
+                    placeholder="One prompt, sent to both — e.g. a question you actually ask"></textarea>
+          <button id="mCmpGo" type="button">Compare</button>
+          <p class="hint">One after the other, so each gets the whole GPU. Models that
+            weren't loaded before are unloaded afterwards.</p>
+          <div id="mCmpOut"></div>
+        </div>
       </div>
     </aside>
     <aside class="sheet" id="photometa" hidden>
@@ -4932,6 +4974,10 @@ _PAGE = r"""<!doctype html>
                             () => { modelEl.value = name;
                                     modelEl.dispatchEvent(new Event("change"));
                                     dismissDrawer(); }]];
+          if (canManage && !loaded.some(l => l.name === name)) {
+            actions.push(["Load", "Put it in GPU memory now, so the first answer doesn't wait",
+                          (btn) => preloadModel(name, btn)]);
+          }
           if (canManage) {
             actions.push(["✕", "Delete from disk", (btn) => deleteModel(name, roles[name], btn)]);
           }
@@ -4945,6 +4991,8 @@ _PAGE = r"""<!doctype html>
         }
 
         drawRoles(status.role_settings || [], installed);
+        fillCompare(installed);
+        document.getElementById("mUpdateAll").disabled = !canManage || !installed.length || updatingAll;
 
         const chips = document.getElementById("mSuggest");
         chips.innerHTML = "";
@@ -5052,14 +5100,14 @@ _PAGE = r"""<!doctype html>
         if (percent !== null) row.bar.value = percent; else row.bar.removeAttribute("value");
       }
 
-      async function pullModel() {
-        const name = mNameEl.value.trim();
+      async function pullModel(given) {
+        const name = (typeof given === "string" ? given : mNameEl.value).trim();
         if (!name || !canManage) return;
         if (pulling[name] && !pulling[name].finished) return;
         if (pulling[name]) { pulling[name].remove(); delete pulling[name]; }
         mWarnEl.textContent = "";
         drawPull(name, { status: "starting" });
-        mNameEl.value = "";
+        if (typeof given !== "string") mNameEl.value = "";
         try {
           const resp = await fetch("api/models/pull", {
             method: "POST", headers: { "Content-Type": "application/json" },
@@ -5233,6 +5281,181 @@ _PAGE = r"""<!doctype html>
 
       document.getElementById("mSearch").addEventListener("click", browseModels);
       mQueryEl.addEventListener("keydown", (e) => { if (e.key === "Enter") browseModels(); });
+
+      // ---- Load ahead, update everything, compare two ----
+
+      const mPreloadEl = document.getElementById("mPreload");
+      const mPreloadNote = document.getElementById("mPreloadNote");
+      rememberToggle(mPreloadEl, "chat.preload", false);
+
+      async function preloadModel(name, btn) {
+        if (!name) return;
+        if (btn) btn.disabled = true;
+        mPreloadNote.textContent = "Loading " + name + " into the GPU…";
+        try {
+          const resp = await fetch("api/models/load", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: name }) });
+          const data = await resp.json().catch(() => ({}));
+          mPreloadNote.textContent = resp.ok
+            ? name + " is ready (" + data.seconds + " s to load)."
+            : "Could not load " + name + ": " + (data.error || "HTTP " + resp.status);
+        } catch (e) {
+          mPreloadNote.textContent = "Could not reach the server to load " + name + ".";
+        }
+        if (btn) btn.disabled = false;
+        if (!modelPaneEl.hidden) refreshModelPane();
+      }
+      // With the box ticked, the model in the picker is loaded when the page
+      // opens and again whenever the picker changes, so the wait for a 20 GB
+      // model happens while you are still typing.
+      function preloadChosen() {
+        if (mPreloadEl.checked && modelEl.value) preloadModel(modelEl.value);
+      }
+      modelEl.addEventListener("change", preloadChosen);
+      mPreloadEl.addEventListener("change", preloadChosen);
+
+      let updatingAll = false;
+      async function updateAll() {
+        if (updatingAll || !canManage) return;
+        const btn = document.getElementById("mUpdateAll");
+        const note = document.getElementById("mUpdateNote");
+        const digests = async () => {
+          const resp = await fetch("api/models");
+          const data = await resp.json().catch(() => ({}));
+          const out = {};
+          for (const m of data.models || []) out[m.name || m.model] = m.digest || "";
+          return out;
+        };
+        updatingAll = true; btn.disabled = true;
+        try {
+          const before = await digests();
+          const names = Object.keys(before).sort();
+          for (let i = 0; i < names.length; i++) {
+            note.textContent = "Checking " + (i + 1) + " of " + names.length + ": " + names[i] + "…";
+            await pullModel(names[i]);
+          }
+          const after = await digests();
+          const changed = names.filter(n => after[n] && after[n] !== before[n]);
+          const failed = names.filter(n => pulling[n] && pulling[n].label
+                                        && /—.*(fail|error|not|lost)/i.test(pulling[n].label.textContent));
+          note.textContent = (changed.length ? "Updated: " + changed.join(", ") + ". " : "")
+            + (names.length - changed.length - failed.length) + " already up to date."
+            + (failed.length ? " Could not check: " + failed.join(", ") + "." : "");
+        } catch (e) {
+          note.textContent = "Update stopped: " + (e.message || e);
+        }
+        updatingAll = false; btn.disabled = false;
+        await loadModels();
+        await refreshModelPane();
+      }
+      document.getElementById("mUpdateAll").addEventListener("click", updateAll);
+
+      const mCmpA = document.getElementById("mCmpA");
+      const mCmpB = document.getElementById("mCmpB");
+      const mCmpOut = document.getElementById("mCmpOut");
+      const mCmpGo = document.getElementById("mCmpGo");
+      function fillCompare(installed) {
+        const names = installed.map(m => m.name || m.model).filter(Boolean).sort()
+          .filter(n => !/embed/i.test(n));
+        for (const [el, fallback] of [[mCmpA, 0], [mCmpB, 1]]) {
+          const keep = el.value || remembered("cmp" + fallback);
+          el.innerHTML = "";
+          for (const n of names) {
+            const o = document.createElement("option");
+            o.value = n; o.textContent = n; el.appendChild(o);
+          }
+          el.value = names.indexOf(keep) >= 0 ? keep : (names[fallback] || names[0] || "");
+        }
+        mCmpGo.disabled = names.length < 2;
+      }
+
+      function cmpStats(st) {
+        const parts = [];
+        if (st.eval_count && st.eval_duration) {
+          parts.push((st.eval_count / (st.eval_duration / 1e9)).toFixed(1) + " tok/s");
+          parts.push(st.eval_count + " tokens");
+        }
+        if (st.first_token_seconds != null) parts.push("first word " + st.first_token_seconds + " s");
+        if (st.load_duration) parts.push("load " + (st.load_duration / 1e9).toFixed(1) + " s");
+        if (st.wall_seconds) parts.push("total " + st.wall_seconds + " s");
+        if (st.size_vram) {
+          parts.push(gb(st.size_vram) + " GPU" + (st.size > st.size_vram ? " +" + gb(st.size - st.size_vram) + " RAM" : ""));
+        }
+        return parts.join(" · ");
+      }
+
+      async function runCompare() {
+        const models = [mCmpA.value, mCmpB.value];
+        const prompt = document.getElementById("mCmpPrompt").value.trim();
+        mCmpOut.innerHTML = "";
+        if (!prompt) { mCmpOut.textContent = "Type a prompt first."; return; }
+        if (!models[0] || models[0] === models[1]) { mCmpOut.textContent = "Pick two different models."; return; }
+        remember("cmp0", models[0]); remember("cmp1", models[1]);
+        const boxes = {};
+        for (const m of models) {
+          const box = document.createElement("div");
+          box.className = "mcmp";
+          const head = document.createElement("div"); head.className = "mcmp-head";
+          const title = document.createElement("span"); title.textContent = m;
+          box.state = document.createElement("span"); box.state.className = "mcmp-stats";
+          box.state.textContent = "waiting";
+          head.appendChild(title); head.appendChild(box.state);
+          box.stats = document.createElement("div"); box.stats.className = "mcmp-stats";
+          box.text = document.createElement("div"); box.text.className = "mcmp-text";
+          box.appendChild(head); box.appendChild(box.stats); box.appendChild(box.text);
+          mCmpOut.appendChild(box); boxes[m] = box;
+        }
+        mCmpGo.disabled = true;
+        const speeds = {};
+        try {
+          const resp = await fetch("api/models/compare", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ prompt: prompt, models: models }) });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            mCmpOut.textContent = data.error || "Could not start the comparison.";
+            mCmpGo.disabled = false;
+            return;
+          }
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let at;
+            while ((at = buffer.indexOf("\n")) >= 0) {
+              const line = buffer.slice(0, at).trim();
+              buffer = buffer.slice(at + 1);
+              if (!line) continue;
+              let msg; try { msg = JSON.parse(line); } catch (e) { continue; }
+              const box = boxes[msg.model];
+              if (!box) continue;
+              if (msg.status) box.state.textContent = msg.status + "…";
+              if (msg.token) { box.state.textContent = "answering…"; box.text.textContent += msg.token; }
+              if (msg.error) { box.state.textContent = "failed"; box.stats.textContent = msg.error; }
+              if (msg.done) {
+                box.state.textContent = "done";
+                box.stats.textContent = cmpStats(msg.stats || {});
+                const st = msg.stats || {};
+                if (st.eval_count && st.eval_duration) speeds[msg.model] = st.eval_count / (st.eval_duration / 1e9);
+              }
+            }
+          }
+        } catch (e) {
+          mCmpOut.appendChild(document.createTextNode("Lost the connection: " + (e.message || e)));
+        }
+        const ranked = Object.keys(speeds).sort((a, b) => speeds[b] - speeds[a]);
+        if (ranked.length === 2) {
+          boxes[ranked[0]].state.textContent = "faster ×" + (speeds[ranked[0]] / speeds[ranked[1]]).toFixed(1);
+          boxes[ranked[0]].state.classList.add("mcmp-best");
+        }
+        mCmpGo.disabled = false;
+        refreshModelPane();
+      }
+      mCmpGo.addEventListener("click", runCompare);
 
       document.getElementById("mPull").addEventListener("click", pullModel);
       mNameEl.addEventListener("keydown", (e) => { if (e.key === "Enter") pullModel(); });
@@ -6270,7 +6493,7 @@ _PAGE = r"""<!doctype html>
       if (railed()) { drawerEl.hidden = false; showPane("chats"); }
       paintEmpty();
 
-      loadModels();
+      loadModels().then(preloadChosen);
       checkVoice().then(loadMicDevices);
       // Plugging a headset in mid-conversation is exactly when you want to
       // change this, and a stale list would still be showing what was there

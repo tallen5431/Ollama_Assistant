@@ -1165,6 +1165,11 @@ the desktop without a terminal on it:
   wins over the server card's setting (`OLLAMA_MODEL`, `WEB_PLANNER_MODEL`, …)
   until you tap **↺**, which puts that job back to the card. Choosing
   "— off —" for the summariser really is off, even if the card sets one.
+  Tick **Load the chosen model as soon as this page opens** and the model in
+  the picker is put into GPU memory when the page loads and whenever you
+  switch, so a 20 GB model's load happens while you are still typing. (It is
+  remembered per browser. How long it stays is `OLLAMA_KEEP_ALIVE`, the same
+  as after an answer.) Each installed model also has a **Load** button.
 - **Download a model** — type a name as it appears on
   [ollama.com/library](https://ollama.com/library) (`qwen3:4b`,
   `nomic-embed-text`) or tap a suggestion. Progress is shown as it goes, and the
@@ -1189,6 +1194,14 @@ the desktop without a terminal on it:
   planner*). **Use** switches the conversation to it. **✕** deletes it from disk
   after asking, and the question says what will stop working if this app is set
   to use it.
+  **⟳ Update all** re-downloads every installed model, one at a time. Ollama
+  only fetches what changed, so a model that is already current takes a few
+  seconds. Afterwards it says which ones actually got a new version.
+- **Compare** — pick two installed models, type a prompt, and both answer it
+  one after the other, so each has the whole GPU. Under each answer: tokens per
+  second, how long until the first word, load time, total time and how much GPU
+  memory it took (and how much spilled into RAM), with the faster one marked.
+  Models that were not loaded before the comparison are unloaded after it.
 
 Downloading fills the desktop's disk and deleting cannot be undone, so by
 default only someone on this machine, the LAN or the tailnet may do either —
@@ -2158,6 +2171,8 @@ settings also appear in `/api/health` as `version` and `settings`.
 | `GET /api/models`    | Installed models (proxy to Ollama `/api/tags`) |
 | `GET /api/models/status` | What is loaded (`/api/ps`), what each configured model is used for, downloads under way, and whether this visitor may change anything |
 | `POST /api/models/role` | Pick the model for a job — body `{ "role": "default"\|"planner"\|"distiller"\|"embed"\|"vision", "name" }`; `"name": null` goes back to the server card's setting |
+| `POST /api/models/load` | Load a model into GPU memory now — body `{ "name" }` |
+| `POST /api/models/compare` | One prompt to 2–3 models in turn — body `{ "prompt", "models": [...] }`. Streams NDJSON: `{"model","token"}`, then `{"model","done":true,"stats"}` per model, then `{"finished":true}` |
 | `GET /api/models/catalog` | Search what can be downloaded — `?source=ollama\|hf&q=…` |
 | `GET /api/models/catalog/tags` | Downloadable versions of one result, with sizes and whether they fit — `?source=&name=` |
 | `POST /api/models/pull` | Download a model — body `{ "name" }`. Streams NDJSON progress, then `{"done": true}` or `{"error"}`; carries on if the client leaves |

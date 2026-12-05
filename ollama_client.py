@@ -110,6 +110,19 @@ def unload_model(name: str) -> None:
                 timeout=(get_timeouts()[0], 60))
 
 
+def load_model(name: str, keep_alive: Any = None) -> None:
+    """Load a model into memory now, so the first answer does not wait for it.
+
+    An empty generate request is Ollama's way of saying "load this": no
+    tokens are produced. The read timeout is long because a 20 GB model
+    coming off disk can take most of a minute.
+    """
+    payload: Dict[str, Any] = {"model": name}
+    if keep_alive not in (None, ""):
+        payload["keep_alive"] = keep_alive
+    post_ollama("/api/generate", payload, timeout=(get_timeouts()[0], 300))
+
+
 def delete_model(name: str) -> None:
     """Remove a model from disk. Raises ValueError with Ollama's reason."""
     url = get_ollama_base() + "/api/delete"

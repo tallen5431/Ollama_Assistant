@@ -28,6 +28,7 @@ import socket
 import sqlite3
 import ipaddress
 import threading
+import time
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -595,6 +596,116 @@ def api_models_unload() -> Any:
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 502
     return jsonify({"ok": True, "unloaded": [name]})
+
+
+@app.route("/api/models/load", methods=["POST"])
+def api_models_load() -> Any:
+    """Load a model into the GPU ahead of the first message.
+
+    Held for OLLAMA_KEEP_ALIVE when that is set, otherwise Ollama's own
+    default (five minutes) — the same as after an answer.
+    """
+    name, refused = _model_request()
+    if refused:
+        return refused
+    started = time.time()
+    try:
+        ollama_client.load_model(name, get_keep_alive() or None)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 502
+    return jsonify({"ok": True, "name": name, "seconds": round(time.time() - started, 1)})
+
+
+COMPARE_MAX_MODELS = 3
+COMPARE_MAX_PROMPT = 8000
+
+
+@app.route("/api/models/compare", methods=["POST"])
+def api_models_compare() -> Any:
+    """One prompt to two or three models, one after another, as NDJSON.
+
+    In turn, not at once: on one GPU two models running together would share
+    it and both look slow. Lines are ``{"model", "status"}``,
+    ``{"model", "token"}``, then ``{"model", "done": true, "stats"}`` (or
+    ``{"model", "error"}``), and finally ``{"finished": true}``. Models that
+    were not in memory before are unloaded afterwards, so a comparison does
+    not leave 40 GB of someone else's choice sitting on the card.
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Expected a JSON body"}), 400
+    prompt = str(body.get("prompt") or "").strip()
+    names = body.get("models")
+    if not prompt:
+        return jsonify({"error": "Type a prompt to compare with"}), 400
+    if len(prompt) > COMPARE_MAX_PROMPT:
+        return jsonify({"error": f"Keep the prompt under {COMPARE_MAX_PROMPT} characters"}), 400
+    if not isinstance(names, list):
+        return jsonify({"error": "Pick the models to compare"}), 400
+    names = list(dict.fromkeys(str(n or "").strip() for n in names if str(n or "").strip()))
+    if not 2 <= len(names) <= COMPARE_MAX_MODELS:
+        return jsonify({"error": f"Pick 2 to {COMPARE_MAX_MODELS} different models"}), 400
+    bad = [n for n in names if not ollama_client.valid_model_name(n)]
+    if bad:
+        return jsonify({"error": f"Not a model name: {bad[0][:80]!r}"}), 400
+
+    def run() -> Iterator[str]:
+        try:
+            before = {m.get("name") or m.get("model") for m in ollama_client.loaded_models()}
+        except ValueError:
+            before = set()
+        messages = [{"role": "user", "content": prompt}]
+        for name in names:
+            yield _line({"model": name, "status": "loading"})
+            started = time.time()
+            first = None
+            stats: Dict[str, Any] = {}
+            thinking = False
+            try:
+                for raw in chat_stream(name, messages, options={"num_ctx": get_num_ctx()}):
+                    try:
+                        chunk = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if chunk.get("error"):
+                        raise ValueError(str(chunk["error"]))
+                    message = chunk.get("message") or {}
+                    if message.get("thinking") and not thinking:
+                        thinking = True
+                        yield _line({"model": name, "status": "thinking"})
+                    token = message.get("content") or ""
+                    if token:
+                        if first is None:
+                            first = time.time()
+                        yield _line({"model": name, "token": token})
+                    if chunk.get("done"):
+                        stats = {k: chunk.get(k) for k in (
+                            "eval_count", "eval_duration", "prompt_eval_count",
+                            "prompt_eval_duration", "load_duration", "total_duration")}
+            except ValueError as exc:
+                yield _line({"model": name, "error": str(exc)})
+                continue
+            stats["wall_seconds"] = round(time.time() - started, 2)
+            stats["first_token_seconds"] = round(first - started, 2) if first else None
+            try:
+                held = next((m for m in ollama_client.loaded_models()
+                             if (m.get("name") or m.get("model")) == name), None)
+            except ValueError:
+                held = None
+            if held:
+                stats["size_vram"] = held.get("size_vram") or 0
+                stats["size"] = held.get("size") or 0
+            yield _line({"model": name, "done": True, "stats": stats})
+        for name in names:
+            if name not in before:
+                try:
+                    ollama_client.unload_model(name)
+                except ValueError:
+                    pass
+        yield _line({"finished": True})
+
+    return Response(stream_with_context(run()), mimetype="application/x-ndjson",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.route("/api/models/catalog", methods=["GET"])
