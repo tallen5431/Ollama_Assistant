@@ -15,6 +15,8 @@ models/
 chat.db
 chat.db-wal
 chat.db-shm
+# Which model does which job, as chosen in the Models panel.
+model_roles.json
 
 # The directory SearXNG's container is given. It chowns whatever it is handed
 # to its own user — which is what cap_add: CHOWN in the compose file is for —

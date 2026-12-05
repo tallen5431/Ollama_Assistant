@@ -564,6 +564,11 @@ _PAGE = r"""<!doctype html>
       #modelPane progress { width:100%; height:0.5rem; }
       #modelPane #mWarn:empty { display:none; }
       #mPulls .mname { white-space:normal; }
+      #mRoles .mrole-row { display:grid; grid-template-columns:8.5rem 1fr auto;
+        gap:0.3rem 0.5rem; align-items:center; padding:0.2rem 0.45rem; }
+      #mRoles select { min-width:0; width:100%; }
+      #mRoles label { font-size:var(--fs-sm); }
+      #mRoles .mwhy { grid-column:1 / -1; font-size:var(--fs-xs); color:var(--faint); }
       #mBrowse .mdesc { font-size:var(--fs-xs); color:var(--muted, inherit);
         white-space:normal; }
       #mBrowse .mtags { padding-left:0.8rem; }
@@ -645,6 +650,14 @@ _PAGE = r"""<!doctype html>
       .recordsview .wrap { max-width:none; }
       .exportbar { display:flex; gap:0.4rem; align-items:center; margin:0.3rem 0 0.6rem; }
       .exportbar a { text-decoration:none; }
+      .importbox { border:1px solid var(--border, #8884); border-radius:var(--r1, 6px);
+        padding:0.6rem 0.75rem; margin:0 0 0.8rem; display:flex; flex-direction:column;
+        gap:0.35rem; align-items:flex-start; }
+      .importbox .hint { margin:0; }
+      .importtable { border-collapse:collapse; font-size:var(--fs-sm); max-width:100%;
+        display:block; overflow-x:auto; }
+      .importtable th, .importtable td { text-align:left; padding:0.2rem 0.6rem 0.2rem 0;
+        border-bottom:1px solid var(--border, #8883); white-space:nowrap; }
       .recordfilter { flex-wrap:wrap; margin-bottom:0.4rem; }
       /* min-width:100% rather than width:100%: fill a wide drawer when four
          columns would otherwise huddle at the left edge, while still being
@@ -970,6 +983,8 @@ _PAGE = r"""<!doctype html>
         <div class="searchhead">In memory now</div>
         <div id="mLoaded"></div>
         <button id="mFree" type="button" hidden>Free all GPU memory</button>
+        <div class="searchhead">Jobs</div>
+        <div id="mRoles"></div>
         <div class="searchhead">Download a model</div>
         <div class="mpull">
           <input id="mName" placeholder="e.g. qwen3:4b" autocomplete="off"
@@ -4321,6 +4336,105 @@ _PAGE = r"""<!doctype html>
         return out;
       }
 
+      // A corrected CSV waiting to be applied: { text, name, planned, done }.
+      let recordImport = null;
+
+      async function previewImport(text, name) {
+        recordImport = { text: text, name: name, planned: null };
+        try {
+          const resp = await fetch("api/records/import", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ csv: text, apply: false }) });
+          recordImport.planned = await resp.json().catch(() => ({ error: "The server's answer was not readable." }));
+        } catch (e) { recordImport.planned = { error: "Could not reach the server." }; }
+        renderRecords();
+      }
+
+      async function applyImport(btn) {
+        btn.disabled = true;
+        let data = {};
+        try {
+          const resp = await fetch("api/records/import", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ csv: recordImport.text, apply: true }) });
+          data = await resp.json().catch(() => ({}));
+        } catch (e) { data = { error: "Could not reach the server." }; }
+        recordImport.done = data.applied
+          ? "Done — " + data.applied.cells + " cell" + (data.applied.cells === 1 ? "" : "s") + " in "
+            + data.applied.updated + " record" + (data.applied.updated === 1 ? "" : "s") + " corrected"
+            + (data.applied.added ? ", " + data.applied.added + " added" : "") + "."
+          : (data.error || "Nothing was applied.");
+        recordImport.planned = null;
+        await refreshRecords();
+        renderRecords();
+      }
+
+      function importBox() {
+        const box = document.createElement("div");
+        box.className = "importbox";
+        const head = document.createElement("strong");
+        head.textContent = "Import " + (recordImport.name || "CSV");
+        box.appendChild(head);
+        const say = (text, cls) => {
+          const p = document.createElement("p");
+          p.className = cls || "hint"; p.textContent = text; box.appendChild(p); return p;
+        };
+        const close = () => { recordImport = null; renderRecords(); };
+        const plan = recordImport.planned;
+        if (recordImport.done) {
+          say(recordImport.done);
+        } else if (!plan) {
+          say("Reading…");
+        } else if (plan.error) {
+          say(plan.error, "hint datewarn");
+        } else {
+          const changes = plan.changes || [], added = plan.new || [];
+          say(plan.rows + " rows read · " + changes.length + " cell" + (changes.length === 1 ? "" : "s")
+              + " changed · " + added.length + " new · " + (plan.skipped || []).length + " skipped");
+          if (changes.length) {
+            const table = document.createElement("table");
+            table.className = "importtable";
+            const top = table.insertRow();
+            for (const h of ["Trip", "Field", "Was", "Becomes"]) {
+              const th = document.createElement("th"); th.textContent = h; top.appendChild(th);
+            }
+            for (const c of changes.slice(0, 200)) {
+              const tr = table.insertRow();
+              for (const v of [c.trip || c.routine, c.field, c.old || "—", c.new]) {
+                tr.insertCell().textContent = v;
+              }
+            }
+            box.appendChild(table);
+            if (changes.length > 200) say("…and " + (changes.length - 200) + " more.");
+          }
+          for (const row of added.slice(0, 20)) {
+            say("New " + row.routine + " record (line " + row.line + "): "
+                + Object.entries(row.fields).map(([k, v]) => k + " " + v).join(" · "));
+          }
+          for (const row of (plan.skipped || []).slice(0, 20)) {
+            say("Line " + row.line + " skipped: " + row.reason);
+          }
+          for (const note of plan.notes || []) say("ⓘ " + note);
+          if (changes.length || added.length) {
+            const go = document.createElement("button");
+            go.type = "button"; go.className = "primary";
+            go.textContent = "Apply " + (changes.length ? changes.length + " change" + (changes.length === 1 ? "" : "s") : "")
+              + (changes.length && added.length ? " and " : "")
+              + (added.length ? "add " + added.length : "");
+            go.addEventListener("click", () => applyImport(go));
+            box.appendChild(go);
+          } else {
+            say("Nothing in this file differs from the log.");
+          }
+        }
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.textContent = recordImport.done || (plan && plan.error) ? "Close" : "Cancel";
+        cancel.addEventListener("click", close);
+        box.appendChild(cancel);
+        return box;
+      }
+
       function renderRecords() {
         // Routines can be edited while the table is open, and a stale formula
         // would explain a cell by a rule that no longer applies.
@@ -4369,6 +4483,19 @@ _PAGE = r"""<!doctype html>
           else { link.target = "_blank"; link.rel = "noopener noreferrer"; }
           bar.appendChild(link);
         }
+        // Corrected in a spreadsheet, back in: preview first, then apply.
+        const importBtn = document.createElement("button");
+        importBtn.type = "button"; importBtn.className = "chip";
+        importBtn.textContent = "⤒ Import CSV";
+        importBtn.title = "Bring back a corrected copy of the CSV export — shows what would change first";
+        const picker = document.createElement("input");
+        picker.type = "file"; picker.accept = ".csv,text/csv"; picker.hidden = true;
+        picker.addEventListener("change", async () => {
+          const file = picker.files && picker.files[0];
+          if (file) await previewImport(await file.text(), file.name);
+        });
+        importBtn.addEventListener("click", () => picker.click());
+        bar.appendChild(importBtn); bar.appendChild(picker);
         const count = document.createElement("span");
         count.className = "voicebar-label";
         count.textContent = shown.length + (shown.length === 1 ? " record" : " records");
@@ -4381,14 +4508,15 @@ _PAGE = r"""<!doctype html>
           chip.type = "button";
           chip.className = "chip" + (recordChecksOnly ? " active" : "");
           chip.textContent = recordChecksOnly ? "Show all records"
-            : (errors ? "⚠ " + errors + " date" + (errors === 1 ? "" : "s") + " to fix · " : "")
-              + (flagged.length - errors ? "ⓘ " + (flagged.length - errors) + " without a date" : "")
+            : ((errors ? "⚠ " + errors + " date" + (errors === 1 ? "" : "s") + " to fix · " : "")
+              + (flagged.length - errors ? "ⓘ " + (flagged.length - errors) + " without a date" : ""))
                 .replace(/ · $/, "");
           chip.title = "Trips whose start time is impossible, missing its date, or out of order with the odometer";
           chip.addEventListener("click", () => { recordChecksOnly = !recordChecksOnly; renderRecords(); });
           bar.appendChild(chip);
         }
         recordListEl.appendChild(bar);
+        if (recordImport) recordListEl.appendChild(importBox());
         // Totals need one routine's columns to mean anything, so they show
         // when the table is one routine's — chosen, or the only one there is.
         const one = recordFilter || (shown.length && shown.every(
@@ -4816,6 +4944,8 @@ _PAGE = r"""<!doctype html>
           mInstalledEl.appendChild(none);
         }
 
+        drawRoles(status.role_settings || [], installed);
+
         const chips = document.getElementById("mSuggest");
         chips.innerHTML = "";
         const have = installed.map(m => m.name || m.model);
@@ -4833,6 +4963,66 @@ _PAGE = r"""<!doctype html>
         for (const p of status.pulls || []) {
           if (!pulling[p.name]) drawPull(p.name, p);
         }
+      }
+
+      // Which model does which job. A choice made here wins over the server
+      // card until it is reset, and takes effect on the next message.
+      function drawRoles(settings, installed) {
+        const box = document.getElementById("mRoles");
+        box.innerHTML = "";
+        const names = installed.map(m => m.name || m.model).filter(Boolean).sort();
+        for (const r of settings) {
+          const row = document.createElement("div");
+          row.className = "mrole-row";
+          const label = document.createElement("label");
+          label.textContent = r.label;
+          const pick = document.createElement("select");
+          pick.disabled = !canManage;
+          pick.setAttribute("aria-label", r.label);
+          const options = (r.empty ? [["", "— " + r.empty + " —"]] : [])
+            .concat(names.map(n => [n, n]));
+          if (r.value && names.indexOf(r.value) < 0 && names.indexOf(r.value + ":latest") < 0) {
+            options.push([r.value, r.value + " (not installed)"]);
+          }
+          for (const [value, text] of options) {
+            const o = document.createElement("option");
+            o.value = value; o.textContent = text;
+            if (value === r.value || value === r.value + ":latest") o.selected = true;
+            pick.appendChild(o);
+          }
+          pick.addEventListener("change", () => setRole(r.role, pick.value, pick));
+          row.appendChild(label); row.appendChild(pick);
+          if (r.chosen_here && canManage) {
+            const reset = document.createElement("button");
+            reset.type = "button"; reset.className = "convo-act";
+            reset.textContent = "↺";
+            reset.title = "Back to the server card's setting (" + r.env + "="
+              + (r.card || "unset") + ")";
+            reset.addEventListener("click", () => setRole(r.role, null, reset));
+            row.appendChild(reset);
+          } else {
+            row.appendChild(document.createElement("span"));
+          }
+          const why = document.createElement("span");
+          why.className = "mwhy";
+          why.textContent = r.why + (r.chosen_here ? " Chosen here." : "");
+          row.appendChild(why);
+          box.appendChild(row);
+        }
+      }
+
+      async function setRole(role, name, control) {
+        control.disabled = true;
+        try {
+          const resp = await fetch("api/models/role", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ role: role, name: name }) });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) mWarnEl.textContent = data.error || "Could not change it.";
+        } catch (e) { mWarnEl.textContent = "Could not reach the server."; }
+        // The default answer is also what a new conversation starts on.
+        if (role === "default") await loadModels();
+        await refreshModelPane();
       }
 
       function drawPull(name, state) {

@@ -1360,6 +1360,14 @@ def normalise_stored(limit: int = 5000) -> Dict[str, int]:
     return {"records": touched, "values": fixed}
 
 
+def set_record_time(rid: str, created_at: float) -> bool:
+    """When a record was kept — for a row imported from a spreadsheet, the
+    time it says, not the moment of the import."""
+    with _connect() as conn:
+        return conn.execute("UPDATE records SET created_at = ? WHERE id = ?",
+                            (float(created_at), rid)).rowcount > 0
+
+
 def delete_record(rid: str) -> bool:
     """Remove one record. False when it didn't exist."""
     with _connect() as conn:

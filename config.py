@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import logging
 import math
+import json
 import os
+import threading
+from pathlib import Path
 from typing import Tuple
 
 LOGGER_NAME = "ollama_chat"
@@ -45,9 +48,85 @@ def get_ollama_base() -> str:
     return base
 
 
+# --- Which model does which job, chosen from the Models panel ---------------
+#
+# Each role starts from its environment variable (set on the server manager
+# card). Picking a model for a role in the panel writes it to a small JSON file
+# beside the database, and that choice wins until it is reset — so trying a new
+# model is a tap rather than an edit and a restart. "" in the file means "off"
+# (or "automatic") on purpose, which is different from not being there.
+
+ROLE_ENV = {
+    "default": "OLLAMA_MODEL",
+    "planner": "WEB_PLANNER_MODEL",
+    "distiller": "WEB_DISTILLER_MODEL",
+    "embed": "WEB_EMBED_MODEL",
+    "vision": "WEB_VISION_MODEL",
+}
+_roles_lock = threading.Lock()
+_roles_cache: dict = {"key": None, "value": {}}
+
+
+def model_roles_path() -> Path:
+    explicit = os.getenv("MODEL_ROLES_FILE", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path(os.getenv("CHAT_DB", "chat.db")).expanduser().parent / "model_roles.json"
+
+
+def get_role_overrides() -> dict:
+    """The roles chosen in the panel, as {role: model}; {} when none."""
+    path = model_roles_path()
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return {}
+    with _roles_lock:
+        if _roles_cache["key"] == key:
+            return dict(_roles_cache["value"])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    value = {k: str(v).strip() for k, v in data.items()
+             if k in ROLE_ENV and isinstance(v, str)} if isinstance(data, dict) else {}
+    with _roles_lock:
+        _roles_cache.update(key=key, value=value)
+    return dict(value)
+
+
+def set_role_override(role: str, model) -> dict:
+    """Choose a model for a role (None puts it back to the card's setting)."""
+    if role not in ROLE_ENV:
+        raise ValueError(f"unknown role: {role}")
+    current = get_role_overrides()
+    if model is None:
+        current.pop(role, None)
+    else:
+        current[role] = str(model).strip()
+    path = model_roles_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    os.replace(temp, path)
+    # Remembered directly: on a filesystem with coarse timestamps, two changes
+    # in the same second would otherwise read back the first.
+    with _roles_lock:
+        _roles_cache.update(key=(str(path), path.stat().st_mtime_ns, path.stat().st_size),
+                            value=dict(current))
+    return current
+
+
+def _role(role: str, from_env: str) -> str:
+    overrides = get_role_overrides()
+    return overrides[role] if role in overrides else from_env
+
+
 def get_default_model() -> str:
     """Return the default model name for chat."""
-    return os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+    return _role("default", os.getenv("OLLAMA_MODEL", "llama3.1:8b")) or \
+        os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 
 
 def get_request_timeout() -> float:
@@ -161,7 +240,7 @@ def get_planner_model() -> str:
     keeps a big answering model from being invoked twice per turn — but only
     if both fit in VRAM at once, otherwise Ollama swaps them and it is slower.
     """
-    return os.getenv("WEB_PLANNER_MODEL", "").strip()
+    return _role("planner", os.getenv("WEB_PLANNER_MODEL", "").strip())
 
 
 def get_vision_model() -> str:
@@ -170,7 +249,7 @@ def get_vision_model() -> str:
     Empty means "pick an installed model that can see". Set WEB_VISION_MODEL to
     pin a specific one (e.g. ``minicpm-v``).
     """
-    return os.getenv("WEB_VISION_MODEL", "").strip()
+    return _role("vision", os.getenv("WEB_VISION_MODEL", "").strip())
 
 
 def get_photo_keep_days() -> float:
@@ -199,7 +278,7 @@ def get_distiller_model() -> str:
     (``qwen3:4b``, ``llama3.2:3b``) that fits alongside the answering model and
     the pages arrive as a few hundred characters each instead of six thousand.
     """
-    return os.getenv("WEB_DISTILLER_MODEL", "").strip()
+    return _role("distiller", os.getenv("WEB_DISTILLER_MODEL", "").strip())
 
 
 def get_web_timeout() -> float:
@@ -254,7 +333,7 @@ def get_web_embed_model() -> str:
     chosen by meaning, so a page that answers in different words than the
     question used is still found.
     """
-    return os.getenv("WEB_EMBED_MODEL", "").strip()
+    return _role("embed", os.getenv("WEB_EMBED_MODEL", "").strip())
 
 
 def get_web_render() -> bool:
