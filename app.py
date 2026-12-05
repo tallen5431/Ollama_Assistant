@@ -40,6 +40,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import authz
 import catalog
 import records
+import records_csv
 import store
 import fields
 import recipes
@@ -58,6 +59,9 @@ from config import (
     get_max_body_bytes,
     get_gpu_memory_gb,
     get_model_admin,
+    get_role_overrides,
+    set_role_override,
+    ROLE_ENV,
     get_num_ctx,
     get_ollama_base,
     get_photo_keep_days,
@@ -414,6 +418,58 @@ def _roles() -> Dict[str, List[str]]:
     return out
 
 
+# What each role is called on the page, and what leaving it empty means.
+ROLE_TEXT = {
+    "default": ("Default answer", "", "Answers when a conversation has not picked a model."),
+    "planner": ("Search planner", "the answering model",
+                "Turns a question into web searches. A small model here is quicker."),
+    "distiller": ("Page summariser", "off",
+                  "Cuts each fetched page down to what matters. Small and fast is best."),
+    "embed": ("Page focus", "keyword matching",
+              "An embedding model (nomic-embed-text) that finds the relevant part of long pages."),
+    "vision": ("Image reader", "automatic", "Reads attached photos when planning a search."),
+}
+
+
+def _role_settings() -> List[Dict[str, Any]]:
+    overrides = get_role_overrides()
+    out = []
+    for role, env in ROLE_ENV.items():
+        label, empty, why = ROLE_TEXT[role]
+        card = os.getenv(env, "llama3.1:8b" if role == "default" else "").strip()
+        out.append({"role": role, "label": label, "empty": empty, "why": why,
+                    "value": overrides.get(role, card), "card": card, "env": env,
+                    "chosen_here": role in overrides})
+    return out
+
+
+@app.route("/api/models/role", methods=["POST"])
+def api_models_role() -> Any:
+    """Pick the model for a role: ``{"role", "name"}``; ``"name": null`` puts it
+    back to the server card's setting. Takes effect on the next message."""
+    if not request.is_json:
+        return jsonify({"error": "Expected a JSON request"}), 415
+    allowed, why = _may_manage_models()
+    if not allowed:
+        return jsonify({"error": why}), 403
+    body = request.get_json(silent=True) or {}
+    role = str(body.get("role") or "") if isinstance(body, dict) else ""
+    if role not in ROLE_ENV:
+        return jsonify({"error": f"Unknown role: {role[:30]!r}"}), 400
+    name = body.get("name")
+    if name is not None:
+        name = str(name).strip()
+        if role == "default" and not name:
+            return jsonify({"error": "The default answer needs a model"}), 400
+        if name and not ollama_client.valid_model_name(name):
+            return jsonify({"error": f"Not a model name: {name[:80]!r}"}), 400
+    try:
+        set_role_override(role, name)
+    except OSError as exc:
+        return jsonify({"error": f"Could not save it: {exc}"}), 500
+    return jsonify({"ok": True, "roles": _role_settings()})
+
+
 @app.route("/api/models/status", methods=["GET"])
 def api_models_status() -> Any:
     """What is in memory now, what each model is for, and downloads under way."""
@@ -432,6 +488,7 @@ def api_models_status() -> Any:
     with _PULLS_LOCK:
         pulls = [dict(v, name=k) for k, v in _PULLS.items()]
     return jsonify({"loaded": loaded, "roles": _roles(), "pulls": pulls,
+                    "role_settings": _role_settings(),
                     "manage": allowed, "manage_reason": why, "error": error})
 
 
@@ -1064,30 +1121,7 @@ def api_record_delete(record_id: str) -> Any:
     return jsonify({"ok": True})
 
 
-# Excel and Sheets read a leading =, + or @ as a formula, so a value that
-# arrived here as text becomes something that runs when the file is opened.
-_CSV_FORMULA = ("=", "+", "@", "\t", "\r")
-
-# "-" is the awkward one. A negative number is an ordinary reading — a
-# temperature, a correction — and quoting every one of them would corrupt the
-# log to prevent nothing. But a spreadsheet does evaluate a leading "-" when
-# what follows is not simply a number: "-2+3" opens as 1, and "-1+cmd|'/c
-# calc'!A0" opens as rather more than that. So: leave the readings alone and
-# defuse the rest, which is what the comment here used to claim was happening.
-_FORMULA_CHARS = re.compile(r"[+*/()!|=&^\[\]{}]")
-
-
-def _csv_safe(value: str) -> str:
-    """One cell, with a leading formula character defused."""
-    text = str(value or "")
-    if text.startswith(_CSV_FORMULA):
-        return "'" + text
-    # A leading "-" only matters when an operator or a reference follows it:
-    # "-5 °C" and "-1,250.75" are readings, "-2+3" opens as 1, and
-    # "-1+cmd|'/c calc'!A0" opens as rather more than that.
-    if text.startswith("-") and _FORMULA_CHARS.search(text):
-        return "'" + text
-    return text
+_csv_safe = records_csv.safe
 
 
 @app.route("/api/records.csv", methods=["GET"])
@@ -1095,44 +1129,38 @@ def api_records_csv() -> Any:
     """The whole log as CSV, for a spreadsheet or another machine's importer.
 
     A real endpoint rather than a download built in the browser: pulling this
-    with curl from wherever the records are meant to end up is the point.
+    with curl from wherever the records are meant to end up is the point. The
+    unit moves to the header and the cell keeps the number alone, so the
+    spreadsheet can sum and sort it; ``record_id`` lets a corrected copy come
+    back through /api/records/import.
     """
-    rows = store.annotate_records(store.list_records(str(request.args.get("routine") or "")))
-    columns = store.record_columns(rows)
-    # The unit moves to the header and the cell keeps the number alone. A cell
-    # reading "$115.94" or "93 mi" is text to a spreadsheet: it will not sum, it
-    # will not chart, and it sorts "100 mi" before "93 mi". Under a header
-    # saying "Total earnings (USD)" the bare 115.94 says exactly as much and is
-    # a number. Timestamps and prose are written out as they stand.
-    # Declared kinds first, inference only where nothing was declared — the
-    # same order the table and the record writer use. Without this a column
-    # declared "text" and stored as text was exported as a number.
-    declared: Dict[str, str] = {}
-    for routine in {r["routine_name"] for r in rows}:
-        for name, kind in store.declared_kinds(routine).items():
-            declared.setdefault(name, kind)
-    kinds, heads = {}, []
-    for name in columns:
-        seen = [r["fields"].get(name, "") for r in rows]
-        kinds[name] = declared.get(name) or values.column_kind(seen, name)
-        unit = values.unit_label(kinds[name], seen)
-        heads.append(f"{name} ({unit})" if unit else name)
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    # trip_date beside taken_at: the day the work was done, which is what a
-    # spreadsheet should sort and group by — taken_at is only when it was saved.
-    writer.writerow(["taken_at", "trip_date", "routine"] + heads)
-    for row in rows:
-        stamp = datetime.fromtimestamp(row["created_at"]).isoformat(timespec="seconds")
-        writer.writerow(
-            [stamp, (row.get("trip") or {}).get("date", ""), _csv_safe(row["routine_name"])] +
-            [_csv_safe(values.number_of(row["fields"].get(name, ""), kinds[name], name))
-             for name in columns])
+    rows = store.annotate_records(
+        store.list_records(str(request.args.get("routine") or ""), limit=100000))
     return Response(
-        buffer.getvalue(),
+        records_csv.export(rows),
         mimetype="text/csv",
         headers={"Content-Disposition": 'attachment; filename="records.csv"'},
     )
+
+
+@app.route("/api/records/import", methods=["POST"])
+def api_records_import() -> Any:
+    """A corrected copy of the CSV export, back in as edits.
+
+    Body ``{"csv": "...", "apply": false}`` returns what would change; the
+    same body with ``"apply": true`` writes it. Only cells that differ from
+    what the export would write now count, blank cells never clear a value,
+    and nothing is ever deleted.
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("csv"), str):
+        return jsonify({"error": "Missing 'csv'"}), 400
+    planned = records_csv.plan(body["csv"])
+    if planned.get("error"):
+        return jsonify(planned), 400
+    if body.get("apply") is True:
+        planned["applied"] = records_csv.apply(planned)
+    return jsonify(planned)
 
 
 @app.route("/api/chat", methods=["POST"])

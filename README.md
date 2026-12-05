@@ -1158,6 +1158,13 @@ the desktop without a terminal on it:
   will unload it. **Unload** frees one now; **Free all GPU memory** frees them
   all, which is the quick fix when switching from a 30B model to something else
   stalls on a 24 GB card.
+- **Jobs** — which model does what: the default answer, the search planner,
+  the page summariser, page focus (an embedding model) and the image reader.
+  Pick one from the installed list and it takes effect on the next message, no
+  restart. The choice is saved to `model_roles.json` beside the database and
+  wins over the server card's setting (`OLLAMA_MODEL`, `WEB_PLANNER_MODEL`, …)
+  until you tap **↺**, which puts that job back to the card. Choosing
+  "— off —" for the summariser really is off, even if the card sets one.
 - **Download a model** — type a name as it appears on
   [ollama.com/library](https://ollama.com/library) (`qwen3:4b`,
   `nomic-embed-text`) or tap a suggestion. Progress is shown as it goes, and the
@@ -1543,6 +1550,22 @@ The table, newest first:
 | --- | --- | --- | --- | --- | --- |
 | 2026-08-07 15:20 | 07/08/26, 16:45 | 🚗 Trip | 68 miles | 3 h 08 min | 21.7 mph |
 
+**Correcting the log in a spreadsheet.** **⤓ CSV**, fix it in Excel or
+Sheets, then **⤒ Import CSV** brings the corrections back. Before anything is
+written you see every change (trip, field, was → becomes) and apply it with
+one tap. Only cells you actually changed count: the export has a `record_id`
+column that ties each row to its record, and a spreadsheet's own rewriting —
+`137.90` saved as `137.9`, `2026-11-18 17:36` saved as `11/18/2026 5:36 PM`,
+a value rounded for display — is recognised and ignored. Bare numbers get the
+unit from their header back (`95.5` under `Total earnings (USD)` is saved as
+`$95.50`). A blank cell never clears a reading, nothing is ever deleted, and
+editing `trip_date` does nothing (it is worked out from the start time — edit
+that instead; the preview says so). A row with no `record_id` that names a
+routine is added as a new record, dated by its `taken_at`. Older exports
+without `record_id` are matched by routine and `taken_at`. Sums are worked out
+again from the corrected readings, so fixing an odometer fixes the distance
+and the rates built on it.
+
 **Trip date vs Kept.** *Kept* is when the row was saved; *Trip date* is when the
 work happened — the first timestamp field (Start time), and it is what the
 weekly totals count by. Every header sorts (tap again to flip). A start time
@@ -1558,7 +1581,7 @@ table filters to them:
 - **ⓘ** a start time with no date — counted on the day it was kept; add the date
   to be sure.
 
-The CSV export has a `trip_date` column beside `taken_at`.
+The CSV export has a `trip_date` column beside `taken_at`, and a `record_id` column last.
 
 **How the fields are found.** The model that just answered is asked to restate
 its own answer as those fields, as JSON — temperature 0, a hard token cap, and
@@ -2134,6 +2157,7 @@ settings also appear in `/api/health` as `version` and `settings`.
 | `GET /api/health`    | JSON status (Ollama host and whether it answers, default model, auth + voice on/off, and `search_backend` — the SearXNG URL this process actually has, or `"duckduckgo"`) |
 | `GET /api/models`    | Installed models (proxy to Ollama `/api/tags`) |
 | `GET /api/models/status` | What is loaded (`/api/ps`), what each configured model is used for, downloads under way, and whether this visitor may change anything |
+| `POST /api/models/role` | Pick the model for a job — body `{ "role": "default"\|"planner"\|"distiller"\|"embed"\|"vision", "name" }`; `"name": null` goes back to the server card's setting |
 | `GET /api/models/catalog` | Search what can be downloaded — `?source=ollama\|hf&q=…` |
 | `GET /api/models/catalog/tags` | Downloadable versions of one result, with sizes and whether they fit — `?source=&name=` |
 | `POST /api/models/pull` | Download a model — body `{ "name" }`. Streams NDJSON progress, then `{"done": true}` or `{"error"}`; carries on if the client leaves |
@@ -2158,6 +2182,7 @@ settings also appear in `/api/health` as `version` and `settings`.
 | `PATCH /api/records/<id>` | Correct fields — body `{ "fields": {...} }`. Merges, so an edit never drops a column it didn't mention, and works out the routine's sums again from the corrected readings |
 | `DELETE /api/records/<id>` | Remove one |
 | `GET /api/records.csv` | The whole log as CSV, ISO timestamps, `?routine=` narrows it |
+| `POST /api/records/import` | A corrected copy of that CSV back in — body `{ "csv", "apply": false }` previews the changes, `"apply": true` writes them |
 | `GET /api/voice/models` | Available + downloadable Vosk speech models |
 | `POST /api/voice/download` | Download a catalog model — body `{ "id": "fr" }`. Streams NDJSON progress (`{"downloaded","total","percent"}`) then the final object; an unknown id is a 400 before any of it |
 | `POST /api/transcribe` | Speech-to-text: POST WAV audio (`?model=<id>` optional), returns `{ "text": ... }` |

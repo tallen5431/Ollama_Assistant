@@ -429,8 +429,9 @@ class TestTheRoutes:
         # The unit is in the header and the cell holds the bare number, so a
         # spreadsheet sums the column instead of treating it as text.
         assert rows[0] == ["taken_at", "trip_date", "routine",
-                           "distance (mi)", "elapsed (hours)"]
-        assert rows[1][2:] == ["🚗 Trip", "68", "3.1333"]
+                           "distance (mi)", "elapsed (hours)", "record_id"]
+        assert rows[1][2:5] == ["🚗 Trip", "68", "3.1333"]
+        assert re.match(r"^[0-9a-f]{32}$", rows[1][5]), "so a corrected copy can come back"
         assert re.match(r"^\d{4}-\d{2}-\d{2}$", rows[1][1]), "the day the work was done"
         # An ISO timestamp, so a spreadsheet and a database both parse it.
         assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$", rows[1][0])
@@ -438,7 +439,7 @@ class TestTheRoutes:
     def test_csv_of_an_empty_log_is_still_valid_csv(self, client):
         rows = list(csv.reader(io.StringIO(
             client.get("/api/records.csv").get_data(as_text=True))))
-        assert rows == [["taken_at", "trip_date", "routine"]]
+        assert rows == [["taken_at", "trip_date", "routine", "record_id"]]
 
     def test_a_ragged_log_keeps_every_column(self, client):
         """Two runs of a routine that changed its fields between them.
@@ -450,7 +451,7 @@ class TestTheRoutes:
         store.add_record("T", {"b": "2"})
         rows = list(csv.reader(io.StringIO(
             client.get("/api/records.csv").get_data(as_text=True))))
-        assert sorted(rows[0][3:]) == ["a", "b"], rows[0]
+        assert sorted(rows[0][3:-1]) == ["a", "b"], rows[0]
         assert all(len(r) == len(rows[0]) for r in rows), rows
         assert sorted(r[3] + r[4] for r in rows[1:]) == ["1", "2"]
 
@@ -783,7 +784,7 @@ class TestFieldsKeepTheirDeclaredOrder:
         store.add_record("T", {name: str(i) for i, name in enumerate(order)})
         rows = list(csv.reader(io.StringIO(
             client.get("/api/records.csv").get_data(as_text=True))))
-        assert rows[0][3:] == order
+        assert rows[0][3:-1] == order
 
     def test_it_is_switched_off_at_the_app_rather_than_per_route(self):
         """Every response, so a later route cannot quietly reintroduce it."""
