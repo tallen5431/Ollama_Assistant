@@ -82,7 +82,10 @@ class TestReadingThePromptsSums:
 
     def test_without_photos_the_times_stay_read_fields(self):
         got = fields.suggest(NAMES, BODY, photos=0)["record"]
-        assert "Start time" in got and "End time" in got
+        # Read by the model, typed as times by their names — not taken from
+        # photos there are none of.
+        assert "Start time: timestamp" in got and "End time: timestamp" in got
+        assert not any("photo" in line for line in got)
 
     def test_the_log_decides_a_readings_kind(self):
         got = fields.suggest(["Fare", "Tip", "Total"], "Total = fare + tip", 0,

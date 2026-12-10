@@ -133,6 +133,21 @@ def _clean(text: str) -> str:
     return _HEDGE.sub("", _WORKING.sub("", flat)).strip()
 
 
+# A date in brackets is the date, not working: models wrote "19:07 (Friday,
+# November 20, 2026)" and "17:35 (afternoon) (UTC-05:00) - 02 December 2026",
+# and stripping the brackets as working left a clock with no day.
+_DATE_IN_BRACKETS = re.compile(r"\(([^()]*\b(?:19|20)\d{2}\b[^()]*)\)")
+_DASH = re.compile(r"\s+[-–—]\s+")
+
+
+def _clean_timestamp(text: str) -> str:
+    flat = " ".join(str(text or "").split())
+    flat = _DAYPART.sub("", flat)
+    flat = _DATE_IN_BRACKETS.sub(r" \1 ", flat)
+    flat = _DASH.sub(" ", flat)
+    return _clean(flat)
+
+
 # What may be left over once the quantity has been read out of a value, and
 # still leave it a quantity. Anything else means the value is prose that merely
 # *contains* a number — "54 miles to Brighton" — and prose must be left exactly
@@ -413,7 +428,7 @@ def parse_as(text: str, kind: str, name: str = "") -> Optional[Value]:
     three shapes sat beside 22 plain numbers, and as text none of them would
     sum. The rate is only dropped when it is the one the column states.
     """
-    body = _clean(text)
+    body = _clean_timestamp(text) if kind == TIMESTAMP else _clean(text)
     if not body or kind in (TEXT, ""):
         return None
     if kind == MONEY:

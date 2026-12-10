@@ -164,6 +164,8 @@ All settings are environment variables (the server manager injects them):
 | `OLLAMA_NUM_CTX`    | `8192`                      | Context window requested when web context is attached |
 | `MODEL_ADMIN`       | `auto`                      | Who may download, delete and unload models from the **Models** panel. `auto`: anyone once Basic Auth is on, otherwise only this machine, the LAN and the tailnet. `on`: anyone who can reach the app. `off`: nobody — the panel only shows what is there |
 | `GPU_MEMORY_GB`     | *(unset)*                   | The GPU's memory in GB, so **Browse** can say whether each download fits (24 for a 3090 Ti). Unset shows sizes without a verdict |
+| `CHAT_BACKUP_KEEP`  | `14`                        | Daily copies of the database to keep in `backups/` beside it. `0` turns backups off |
+| `CHAT_BACKUP_DIR`   | *(beside the database)*     | Where the daily backups go |
 | `CHAT_AUTH_USER` / `CHAT_AUTH_PASSWORD` | *(unset)* | Enable HTTP Basic Auth (or use `CHAT_AUTH=user:password`). Both halves are needed — with only one set, auth stays **off**, and the startup banner says so rather than leaving you to assume otherwise |
 | `CHAT_AUTH_REALM`   | `Ollama Chat`               | Name the browser shows in its password prompt. Only read when Basic Auth is on |
 | `VOSK_MODEL`        | `en-us`                     | Default Vosk language id (e.g. `es`, `fr`, `de`) |
@@ -1153,6 +1155,8 @@ and it will be far slower.
 ☰ → **Models** (or the sliders button beside the model picker) shows what is on
 the desktop without a terminal on it:
 
+- **Ollama version** — the desktop's, at the top. A model that needs a newer
+  Ollama says so when you download it, with how to update.
 - **In memory now** — each loaded model, how much GPU memory it holds (and how
   much spilled into RAM, which is why a too-big model is slow), and when Ollama
   will unload it. **Unload** frees one now; **Free all GPU memory** frees them
@@ -1210,6 +1214,19 @@ the lists and a line saying why the buttons are off. Behind the reverse proxy
 the address checked is the one the proxy reports; if the app were exposed to the
 internet *without* a proxy, a visitor could claim any address, which is one more
 reason to turn Basic Auth on before doing that.
+
+## Backups
+
+The database (`chat.db` — conversations, routines and records) is copied once a
+day to `backups/chat-YYYY-MM-DD.db` beside it, with SQLite's own backup so the
+copy is consistent while the app is running. The newest 14 are kept
+(`CHAT_BACKUP_KEEP`; `0` turns backups off; `CHAT_BACKUP_DIR` puts them
+elsewhere). The first copy is made at startup, *before* the app tidies or
+rechecks any stored value, so there is always a copy from before any automatic
+change. `/api/health` and the 🐞 report say how many there are and the latest.
+
+To restore one: stop the app, copy the backup over `chat.db` (and delete any
+`chat.db-wal` / `chat.db-shm` beside it), start the app.
 
 ## Conversation history
 
@@ -1582,19 +1599,44 @@ and the rates built on it.
 **Trip date vs Kept.** *Kept* is when the row was saved; *Trip date* is when the
 work happened — the first timestamp field (Start time), and it is what the
 weekly totals count by. Every header sorts (tap again to flip). A start time
-with only a clock (`18:47`) takes the day it was kept, or the day before when it
-was kept earlier than that clock — a trip saved at 00:35 began yesterday.
+with only a clock (`18:47`) goes on the latest day that has the whole trip
+finished by the time it was kept — a trip saved at 00:35 began yesterday, and
+one driven 13:49–21:14 but saved at 14:11 was the day before. Dates written out
+in words (`19:07 (Friday, November 20, 2026)`, `17:35 (afternoon) (UTC-05:00) -
+02 December 2026`) are read as dates and tidied to `2026-11-20 19:07`.
 
 Dates that can't be right are flagged in the Trip date cell, and a chip above the
 table filters to them:
 
-- **⚠** a start more than 30 minutes after the row was saved, or an odometer
-  that puts the trip after another whose start time is later — one of the two
-  dates is wrong. Edit the Start time cell to fix it.
+- **⚠** a start or end more than 30 minutes after the row was saved, two trips
+  that overlap in time, or an odometer that puts the trip after another whose
+  start time is later — one of the two dates is wrong. Edit the Start time cell
+  to fix it.
+- **⚠** text where a time should be (`Full Self-Driving Comp` — the model read
+  the wrong part of the screen).
+- **⚠** the same start and end odometer as another record: saved twice. The
+  copy that reads worse is flagged and **left out of the totals**, so a
+  duplicate never doubles a week; delete it with ×.
 - **ⓘ** a start time with no date — counted on the day it was kept; add the date
   to be sure.
 
 The CSV export has a `trip_date` column beside `taken_at`, and a `record_id` column last.
+
+**When the records drift.** A routine that only lists field names leaves every
+sum to whichever model answers, and models differ: one real log had 19:22 to
+21:42 written down as "2 hours", an hourly rate of $40.00 that its own times
+put at $32.89, and "1.651 miles per dollar" in a $/mile column. When the field
+names make the sums obvious — start and end odometer → distance, start and end
+time → elapsed, then speed, per-mile and per-hour — Records shows **The model is
+doing this log's arithmetic, and it drifts** with how many values disagree with
+their own readings. **See the corrections** lists every one (trip, field, was →
+becomes) before anything is written; **Let the app do the math** saves the
+routine with those sums and works the whole log out again. What the model wrote
+is kept in each record's history. From then on the model is only asked for the
+readings, in one date format (`YYYY-MM-DD HH:MM`), and the app does the rest.
+
+Weeks and Months also get a bar chart of each period's earnings (hover a bar
+for its $/hour and runs).
 
 **How the fields are found.** The model that just answered is asked to restate
 its own answer as those fields, as JSON — temperature 0, a hard token cap, and

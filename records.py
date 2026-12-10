@@ -154,7 +154,12 @@ _ASK_AS = {
     "distance": "a distance, with its unit",
     "speed": "a speed, with its unit",
     "duration": "a length of time",
-    "timestamp": "a date and time",
+    # One shape, whichever model is answering. Models wrote the same start
+    # time six ways in one real log — "19:07 (Friday, November 20, 2026)",
+    # "17:35 (afternoon) (UTC-05:00) - 02 December 2026" — and a time copied
+    # without its date cannot be put in the right week.
+    "timestamp": "a date and time, written YYYY-MM-DD HH:MM with the date if the "
+                 "answer gives it; only HH:MM if it gives no date",
     "number": "a number",
     "text": "text",
 }

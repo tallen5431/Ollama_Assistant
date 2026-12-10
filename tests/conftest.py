@@ -12,6 +12,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# The app backs the database up when it is imported. Tests reload it hundreds
+# of times against throwaway databases; tests/test_backups.py covers backups.
+import os  # noqa: E402
+os.environ.setdefault("CHAT_BACKUP_AT_START", "0")
+
 
 # Modules whose functions get stubbed a lot. "app" is the one that actually
 # matters: it binds its dependencies by value at import time, so a stub that

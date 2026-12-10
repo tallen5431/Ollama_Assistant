@@ -97,6 +97,21 @@ def valid_model_name(name: str) -> bool:
     return bool(name) and len(name) <= 200 and bool(_MODEL_NAME.match(name))
 
 
+def server_version(timeout: Any = None) -> str:
+    """The desktop's Ollama version ("0.40.19"), or "" if it does not say."""
+    data = get_ollama("/api/version", timeout=timeout or (get_timeouts()[0], 5))
+    return str(data.get("version") or "")
+
+
+_NEEDS = re.compile(r"requires? (?:a newer version of )?ollama(?: version)? v?(\d+(?:\.\d+)+)", re.I)
+
+
+def needs_newer(message: str) -> str:
+    """The Ollama version a download error asks for, or ""."""
+    m = _NEEDS.search(message or "")
+    return m.group(1) if m else ""
+
+
 def loaded_models() -> List[Dict[str, Any]]:
     """Models in memory now, with how much VRAM each holds (Ollama /api/ps)."""
     data = get_ollama("/api/ps", timeout=(get_timeouts()[0], 10))

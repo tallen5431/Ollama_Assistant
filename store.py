@@ -1016,6 +1016,37 @@ def recheck_records(routine_name: str, limit: int = 5000) -> Dict[str, Any]:
     return out
 
 
+def preview_declaration(routine_name: str, record: Any, limit: int = 5000) -> Dict[str, Any]:
+    """What ``recheck_records`` would change if the routine declared ``record``.
+
+    Nothing is written. Shown before a suggested declaration is applied, so
+    the person deciding sees the actual corrections to their own log — "2h"
+    becoming "2h 20m" on the 26th — rather than a promise.
+    """
+    out: Dict[str, Any] = {"records": 0, "values": 0, "changes": []}
+    declaration = fields.parse(record)
+    if not routine_name or not db_path().exists() or not any(f.computed for f in declaration):
+        return out
+    group = annotate_records(list_records(routine_name, limit=limit))
+    if not group:
+        return out
+    with _connect() as conn:
+        kinds = _column_kinds(routine_name, {}, conn, fields.kinds(declaration))
+    for record_row in group:
+        result = _rechecked(record_row, declaration, kinds)
+        if not result:
+            continue
+        changes = result[3]
+        out["records"] += 1
+        out["values"] += len(changes)
+        trip = (record_row.get("trip") or {})
+        out["changes"].extend(dict(c, id=record_row["id"],
+                                   trip=trip.get("start") or trip.get("date", ""))
+                              for c in changes)
+    out["of"] = len(group)
+    return out
+
+
 def _totals_inputs(routine_name: str, limit: int) -> Optional[tuple]:
     """``(records, declaration, kinds, columns)`` for one routine's log."""
     if not routine_name or not db_path().exists():

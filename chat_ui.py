@@ -677,6 +677,13 @@ _PAGE = r"""<!doctype html>
         padding:0.6rem 0.75rem; margin:0 0 0.8rem; display:flex; flex-direction:column;
         gap:0.35rem; align-items:flex-start; }
       .importbox .hint { margin:0; }
+      .mathoffer { border-color:var(--accent); }
+      .tchart { display:flex; align-items:flex-end; gap:0.3rem; height:9rem;
+        margin:0.5rem 0 0.8rem; padding:0 0.2rem; overflow-x:auto; }
+      .tbar { flex:1 0 2.2rem; display:flex; flex-direction:column; align-items:center;
+        justify-content:flex-end; height:100%; gap:0.15rem; }
+      .tbar-fill { width:70%; background:var(--accent); border-radius:3px 3px 0 0; opacity:0.85; }
+      .tbar-value, .tbar-label { font-size:0.65rem; color:var(--faint); white-space:nowrap; }
       .importtable { border-collapse:collapse; font-size:var(--fs-sm); max-width:100%;
         display:block; overflow-x:auto; }
       .importtable th, .importtable td { text-align:left; padding:0.2rem 0.6rem 0.2rem 0;
@@ -1003,6 +1010,7 @@ _PAGE = r"""<!doctype html>
            terminal on another machine. -->
       <div id="modelPane" hidden>
         <p class="convo-empty" id="mWarn"></p>
+        <p class="hint" id="mVersion"></p>
         <div class="searchhead">In memory now</div>
         <div id="mLoaded"></div>
         <button id="mFree" type="button" hidden>Free all GPU memory</button>
@@ -2574,6 +2582,18 @@ _PAGE = r"""<!doctype html>
             " · pages " + set.max_docs + " · page chars " + set.max_chars +
             " · cache " + set.cache_minutes + " min · carry " + set.carry_turns +
             " · search " + set.search_backend);
+        }
+        const desk = info.desktop || {};
+        if (desk.ollama_version || (desk.loaded || []).length) {
+          lines.push("Desktop: Ollama " + (desk.ollama_version || "?") + " · in GPU: "
+            + ((desk.loaded || []).map(m => m.name + " " + (m.size_vram / 1e9).toFixed(1) + " GB"
+                + (m.size > m.size_vram ? " (+" + ((m.size - m.size_vram) / 1e9).toFixed(1) + " GB RAM)" : ""))
+               .join(", ") || "nothing"));
+        }
+        if (info.backups) {
+          lines.push("Backups: " + (info.backups.count || 0) + " kept"
+            + (info.backups.latest ? ", latest " + info.backups.latest : "")
+            + (info.backups.keep ? "" : " (off)"));
         }
         lines.push("Toggles: web " + (webEl.checked ? "on" : "off") + " · photo details " +
           (exifEl.checked ? "on" : "off") + " · screen " + window.innerWidth + "px");
@@ -4564,6 +4584,9 @@ _PAGE = r"""<!doctype html>
         const one = recordFilter || (shown.length && shown.every(
           r => r.routine_name === shown[0].routine_name) ? shown[0].routine_name : "");
         if (one) {
+          const offer = document.createElement("div");
+          recordListEl.appendChild(offer);
+          offerMath(offer, one);
           const holder = document.createElement("div");
           holder.className = "totals";
           recordListEl.appendChild(holder);
@@ -4687,6 +4710,114 @@ _PAGE = r"""<!doctype html>
       // happen after every correction.
       let totalsBy = "weeks";
       let totalsMore = false;
+      // A routine whose sums the model writes (elapsed time, speed, rates)
+      // drifts: different models round differently, and some get the
+      // arithmetic wrong. When the field names say what the sums are, offer to
+      // have the app work them out instead — and show the corrections first.
+      const mathDismissed = {};
+      async function offerMath(box, routineName) {
+        const routine = routines.filter(r => r.name === routineName)[0];
+        if (!routine || mathDismissed[routine.id]) return;
+        let suggestion = null;
+        try {
+          const resp = await fetch("api/routines/" + encodeURIComponent(routine.id) + "/suggestion?preview=1");
+          if (resp.ok) suggestion = (await resp.json()).suggestion;
+        } catch (e) { return; }
+        const preview = suggestion && suggestion.preview;
+        if (!preview || !preview.values) return;
+        box.className = "importbox mathoffer";
+        const head = document.createElement("strong");
+        head.textContent = "The model is doing this log's arithmetic, and it drifts";
+        const say = document.createElement("p");
+        say.className = "hint";
+        say.textContent = preview.values + " value" + (preview.values === 1 ? "" : "s") + " in "
+          + preview.records + " of " + preview.of + " records don't match their own readings. "
+          + "Let the app work them out instead: "
+          + (suggestion.why || []).map(w => w.split(" — ")[0]).join("; ") + ".";
+        box.appendChild(head); box.appendChild(say);
+        const table = document.createElement("table");
+        table.className = "importtable";
+        table.hidden = true;
+        const top = table.insertRow();
+        for (const h of ["Trip", "Field", "Was", "Becomes"]) {
+          const th = document.createElement("th"); th.textContent = h; top.appendChild(th);
+        }
+        for (const c of preview.changes.slice(0, 300)) {
+          const tr = table.insertRow();
+          for (const v of [c.trip, c.field, c.was || "—", c.now]) tr.insertCell().textContent = v;
+        }
+        const show = document.createElement("button");
+        show.type = "button"; show.textContent = "See the corrections";
+        show.addEventListener("click", () => {
+          table.hidden = !table.hidden;
+          show.textContent = table.hidden ? "See the corrections" : "Hide the corrections";
+        });
+        const go = document.createElement("button");
+        go.type = "button"; go.className = "primary";
+        go.textContent = "Let the app do the math";
+        go.title = "Saves the routine's fields with these sums. What the model wrote is kept in each record's history.";
+        go.addEventListener("click", async () => {
+          go.disabled = true;
+          try {
+            const resp = await fetch("api/routines/" + encodeURIComponent(routine.id), {
+              method: "PATCH", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ record: suggestion.record }) });
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            for (const k of Object.keys(derivedCache)) delete derivedCache[k];
+            await refreshRoutines();
+            await refreshRecords();
+            renderRecords();
+          } catch (e) { say.textContent = "Could not save it: " + (e.message || e); go.disabled = false; }
+        });
+        const later = document.createElement("button");
+        later.type = "button"; later.textContent = "Not now";
+        later.addEventListener("click", () => { mathDismissed[routine.id] = true; box.remove(); });
+        const acts = document.createElement("div");
+        acts.className = "exportbar";
+        acts.appendChild(go); acts.appendChild(show); acts.appendChild(later);
+        box.appendChild(acts);
+        box.appendChild(table);
+      }
+
+      // Bars for each period's first money total (else its first total), so a
+      // good week and a slow one are visible without reading the numbers.
+      function totalsChart(periods, columns) {
+        const pick = columns.filter(c => c.how === "sum" && c.kind === "money")[0]
+          || columns.filter(c => c.how === "sum")[0];
+        if (!pick || periods.length < 2) return null;
+        const number = (text) => parseFloat(String(text || "").replace(/[^0-9.\-]/g, "")) || 0;
+        const rate = columns.filter(c => c.how === "rate" && c.kind === "money"
+                                     && /hour|time/i.test(c.name))[0];
+        const shown = periods.slice(0, 16).reverse();
+        const top = Math.max(...shown.map(p => number(p.values[pick.name])), 1);
+        const chart = document.createElement("div");
+        chart.className = "tchart";
+        chart.setAttribute("role", "img");
+        chart.setAttribute("aria-label", pick.name + " by period");
+        for (const p of shown) {
+          const value = number(p.values[pick.name]);
+          const col = document.createElement("div");
+          col.className = "tbar";
+          col.title = p.label + ": " + (p.values[pick.name] || "—")
+            + (rate && p.values[rate.name] ? " · " + p.values[rate.name] + "/h" : "")
+            + " · " + p.count + " run" + (p.count === 1 ? "" : "s");
+          const amount = document.createElement("span");
+          amount.className = "tbar-value";
+          amount.textContent = value >= 1000 ? "$" + (value / 1000).toFixed(1) + "k" : (p.values[pick.name] || "");
+          const bar = document.createElement("div");
+          bar.className = "tbar-fill";
+          bar.style.height = Math.max(2, Math.round(value / top * 100)) + "%";
+          const label = document.createElement("span");
+          label.className = "tbar-label";
+          label.textContent = p.key && p.key.length === 10
+            ? new Date(p.key + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })
+            : (p.key ? new Date(p.key + "-15T12:00").toLocaleDateString([], { month: "short" }) : "");
+          col.appendChild(amount); col.appendChild(bar); col.appendChild(label);
+          chart.appendChild(col);
+        }
+        return chart;
+      }
+
       async function fillTotals(holder, routineName) {
         let summary = null;
         try {
@@ -4728,6 +4859,10 @@ _PAGE = r"""<!doctype html>
             pick.appendChild(more);
           }
           holder.appendChild(pick);
+          if (totalsBy !== "all") {
+            const chart = totalsChart(every, summary.columns);
+            if (chart) holder.appendChild(chart);
+          }
           const wrap = document.createElement("div");
           wrap.className = "tablewrap";
           const table = document.createElement("table");
@@ -4937,6 +5072,9 @@ _PAGE = r"""<!doctype html>
           status.error = "Could not reach the server.";
         }
         canManage = !!status.manage;
+        document.getElementById("mVersion").textContent = status.ollama_version
+          ? "Ollama " + status.ollama_version + " on the desktop. A model that needs a newer one "
+            + "says so when you download it." : "";
         mWarnEl.textContent = status.error || (canManage ? "" : status.manage_reason || "");
         document.getElementById("mPull").disabled = !canManage;
         mNameEl.disabled = !canManage;
