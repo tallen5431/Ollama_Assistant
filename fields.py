@@ -762,6 +762,41 @@ def _prose_sums(text: str) -> List[Tuple[str, str, str, str]]:
     return out
 
 
+def _sums_by_name(fields: List[Field]) -> List[Tuple[str, str, str, str]]:
+    """The sums a set of field names implies on its own, in an order where
+    each only uses fields that come before it or are read directly."""
+    plain = [f for f in fields if not f.computed]
+
+    def one(test) -> str:
+        found = [f.name for f in plain if test(_words(f.name))]
+        return found[0] if len(found) == 1 else ""
+
+    money = lambda w: bool(w & {"earning", "fare", "pay", "income", "revenue", "wage"})
+    start_odo = one(lambda w: "odometer" in w and w & {"start", "begin", "beginning"})
+    end_odo = one(lambda w: "odometer" in w and w & {"end", "finish", "final"})
+    start_time = one(lambda w: "time" in w and "start" in w and len(w) == 2)
+    end_time = one(lambda w: "time" in w and "end" in w and len(w) == 2)
+    distance = one(lambda w: "distance" in w and "odometer" not in w)
+    # "hour" and "duration" both read as "time" here.
+    elapsed = one(lambda w: "elapsed" in w) or one(lambda w: w == {"time"})
+    speed = one(lambda w: "speed" in w)
+    total = one(lambda w: money(w) and not w & {"mile", "time", "per"})
+    per_mile = one(lambda w: money(w) and "mile" in w)
+    per_hour = one(lambda w: money(w) and "time" in w)
+    out = []
+    if distance and start_odo and end_odo:
+        out.append((distance, end_odo, "-", start_odo))
+    if elapsed and start_time and end_time:
+        out.append((elapsed, end_time, "-", start_time))
+    if speed and distance and elapsed:
+        out.append((speed, distance, "/", elapsed))
+    if per_mile and total and distance:
+        out.append((per_mile, total, "/", distance))
+    if per_hour and total and elapsed:
+        out.append((per_hour, total, "/", elapsed))
+    return out
+
+
 def _kind_by_name(name: str) -> str:
     words = _words(name)
     if words & {"odometer", "mileage"}:
@@ -769,6 +804,8 @@ def _kind_by_name(name: str) -> str:
     if words & {"earning", "fare", "tip", "pay", "income", "revenue", "cost",
                 "price", "fee", "wage"}:
         return values.MONEY
+    if "time" in words and words & {"start", "end"} and len(words) == 2:
+        return values.TIMESTAMP
     return ""
 
 
@@ -798,6 +835,10 @@ def suggest(raw: Any, body: str = "", photos: int = 0,
     current = parse(raw)
     if not current:
         return None
+    # "text" is what an empty column is read as, which says nothing about what
+    # it will hold: a new log's Start time column was "text" and that sank
+    # every sum built on it.
+    seen = {k: v for k, v in (seen or {}).items() if v and v != values.TEXT}
     by_name = {f.name.lower(): f for f in current}
     proposed: Dict[str, Field] = {}
     why: List[str] = []
@@ -820,6 +861,17 @@ def suggest(raw: Any, body: str = "", photos: int = 0,
             continue
         proposed[field.name] = Field(name, "", a, op, b)
         why.append(f"{name} = {a} {op} {b} — worked out here, from “{whole}”")
+
+    # Nothing in the prompt, but the names alone say it: a log with a start and
+    # an end odometer and a "Distance traveled" has only one sensible sum. A
+    # real routine listed just the names, the model did all five sums, and a
+    # quarter of them were off — 19:22 to 21:42 written down as 2 hours.
+    for name, a, op, b in _sums_by_name(current):
+        field = by_name.get(name.lower())
+        if field is None or field.computed or field.source or field.name in proposed:
+            continue
+        proposed[field.name] = Field(field.name, "", a, op, b)
+        why.append(f"{field.name} = {a} {op} {b} — worked out here, going by the names")
 
     if photos >= 2 and not any(f.source for f in current):
         for field in current:

@@ -39,6 +39,7 @@ from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import authz
+import backups
 import catalog
 import records
 import records_csv
@@ -202,6 +203,11 @@ except Exception:  # noqa: BLE001 - a tidy-up must never stop the app starting
 # against the others. Records already kept are the ones that need this most,
 # since they are the whole log. Lossless — a value that changes has the model's
 # own wording written to `raw` first — and idempotent, so a tidy log is a no-op.
+# A copy of the database first, before anything below rewrites a value, and
+# then one a day. See backups.py.
+if os.getenv("CHAT_BACKUP_AT_START", "1") != "0":
+    backups.start()
+
 try:
     store.normalise_stored()
 except Exception:  # noqa: BLE001 - same rule: never stop the app starting
@@ -331,8 +337,27 @@ def health() -> Any:
             # at. Model names and numbers only — nothing secret.
             "version": _VERSION,
             "settings": _settings_summary(),
+            "desktop": _desktop_status() if reachable else {},
+            "backups": backups.status(),
         }
     )
+
+
+def _desktop_status() -> Dict[str, Any]:
+    """The desktop's Ollama version and what is in its GPU, for the debug
+    report and the Models panel. Short timeouts: this is on the page-load path."""
+    out: Dict[str, Any] = {}
+    try:
+        out["ollama_version"] = ollama_client.server_version(timeout=(3, 4))
+    except Exception:  # noqa: BLE001 - an old Ollama without /api/version
+        out["ollama_version"] = ""
+    try:
+        out["loaded"] = [{"name": m.get("name") or m.get("model") or "",
+                          "size": m.get("size") or 0, "size_vram": m.get("size_vram") or 0}
+                         for m in ollama_client.loaded_models()]
+    except Exception:  # noqa: BLE001
+        out["loaded"] = []
+    return out
 
 
 def _app_version() -> str:
@@ -432,6 +457,13 @@ ROLE_TEXT = {
 }
 
 
+def _version_quietly() -> str:
+    try:
+        return ollama_client.server_version()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _role_settings() -> List[Dict[str, Any]]:
     overrides = get_role_overrides()
     out = []
@@ -490,6 +522,7 @@ def api_models_status() -> Any:
         pulls = [dict(v, name=k) for k, v in _PULLS.items()]
     return jsonify({"loaded": loaded, "roles": _roles(), "pulls": pulls,
                     "role_settings": _role_settings(),
+                    "ollama_version": _version_quietly(),
                     "manage": allowed, "manage_reason": why, "error": error})
 
 
@@ -545,9 +578,17 @@ def api_models_pull() -> Any:
             with _PULLS_LOCK:
                 _PULLS.pop(name, None)
         except ValueError as exc:
+            message = str(exc)
+            wanted = ollama_client.needs_newer(message)
+            if wanted:
+                # Ollama's own wording says what is wrong but not what to do.
+                message = (f"{name} needs Ollama {wanted} or newer on the desktop. "
+                           "Update Ollama there (ollama.com/download, or "
+                           "\"Restart to update\" in its tray menu), then try again. "
+                           f"({message})")
             with _PULLS_LOCK:
-                _PULLS[name] = {"status": "failed", "error": str(exc), "finished": True}
-            emit(_line({"error": str(exc)}))
+                _PULLS[name] = {"status": "failed", "error": message, "finished": True}
+            emit(_line({"error": message}))
         except Exception as exc:  # noqa: BLE001 - report, never 500 mid-stream
             logger.exception("Pulling %s failed", name)
             with _PULLS_LOCK:
@@ -1064,7 +1105,15 @@ def api_routine_update(routine_id: str) -> Any:
 @app.route("/api/routines/<routine_id>/suggestion", methods=["GET"])
 def api_routine_suggestion(routine_id: str) -> Any:
     """The declaration this routine's prompt already describes, if any."""
-    return jsonify({"suggestion": _suggestion_quietly(routine_id)})
+    suggestion = _suggestion_quietly(routine_id)
+    if suggestion and request.args.get("preview"):
+        routine = store.get_routine(routine_id)
+        try:
+            suggestion["preview"] = store.preview_declaration(
+                (routine or {}).get("name", ""), suggestion.get("record"))
+        except Exception:  # noqa: BLE001 - the suggestion stands without it
+            logger.exception("Could not preview the suggestion for %s", routine_id)
+    return jsonify({"suggestion": suggestion})
 
 
 def _suggestion_quietly(routine_id: Any) -> Optional[Dict[str, Any]]:

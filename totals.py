@@ -87,45 +87,84 @@ _CLOCK = re.compile(r"^(\d{1,2}):(\d{2})\b")
 NO_DATE = "no date in it — the day comes from when it was kept"
 
 
-def trip_start(record: Dict[str, Any], kinds: Dict[str, str],
-               columns: List[str]) -> Tuple[Optional[datetime], date, str]:
-    """When a run started — ``(start, day, where that came from)``.
+def _moment(text: str) -> Tuple[str, Optional[datetime], Optional[date], Optional[Tuple[int, int]]]:
+    """How much of a when a value gives: ("full", dt) / ("date", day) /
+    ("clock", (h, m)) / ("bad") for text that is not a time / ("") for empty."""
+    text = str(text or "").strip()
+    if not text:
+        return "", None, None, None
+    parsed = values.parse_as(text, values.TIMESTAMP)
+    stamp = parsed.text if parsed else text
+    full = _DATE_TIME.match(stamp)
+    if full:
+        try:
+            moment = datetime(*(int(g) for g in full.groups()))
+            return "full", moment, moment.date(), None
+        except ValueError:
+            return "bad", None, None, None
+    day_only = _DATE.match(stamp)
+    if day_only:
+        try:
+            return "date", None, date(*(int(g) for g in day_only.groups())), None
+        except ValueError:
+            return "bad", None, None, None
+    clock = _CLOCK.match(text)
+    if clock and int(clock.group(1)) < 24 and int(clock.group(2)) < 60:
+        return "clock", None, None, (int(clock.group(1)), int(clock.group(2)))
+    return "bad", None, None, None
 
-    From the run's first timestamp column that holds anything: a full date and
-    time gives both; a date alone gives the day. A clock time with no date
-    ("18:47", "16:53 (UTC-05:00)") is put on the day the run was kept — or the
-    day before, when it was kept earlier in the day than it started, which is
-    a trip driven in the evening and saved after midnight. With nothing to go
-    on, the day it was kept. ``start`` is wall-clock time as written.
+
+def _times(record: Dict[str, Any], kinds: Dict[str, str], columns: List[str]) -> List[Tuple[str, tuple]]:
+    """Every timestamp column that holds anything, in order, read."""
+    return [(name, _moment(record["fields"].get(name, ""))) for name in columns
+            if kinds.get(name) == values.TIMESTAMP and str(record["fields"].get(name, "")).strip()]
+
+
+def trip_span(record: Dict[str, Any], kinds: Dict[str, str], columns: List[str]
+              ) -> Tuple[Optional[datetime], Optional[datetime], date, str]:
+    """``(start, end, day, where the day came from)`` for one run.
+
+    The first timestamp column that reads as a time is the start, the next one
+    the end. A clock with no date ("18:47") is placed on the latest day that
+    has the whole run finished by the time it was kept: a trip driven 13:49 to
+    21:14 and saved at 14:11 cannot be that day's, so it is the day before.
+    Only the start was used for this at first, and a real log put exactly that
+    trip on the wrong day.
     """
     kept = datetime.fromtimestamp(float(record.get("created_at") or 0))
-    for name in columns:
-        if kinds.get(name) != values.TIMESTAMP:
-            continue
-        text = str(record["fields"].get(name, "")).strip()
-        if not text:
-            continue
-        full = _DATE_TIME.match(text)
-        if full:
-            try:
-                start = datetime(*(int(g) for g in full.groups()))
-                return start, start.date(), name
-            except ValueError:
-                continue
-        day_only = _DATE.match(text)
-        if day_only:
-            try:
-                return None, date(*(int(g) for g in day_only.groups())), name
-            except ValueError:
-                continue
-        clock = _CLOCK.match(text)
-        if clock and int(clock.group(1)) < 24 and int(clock.group(2)) < 60:
-            start = kept.replace(hour=int(clock.group(1)), minute=int(clock.group(2)),
-                                 second=0, microsecond=0)
-            if start > kept:
-                start -= timedelta(days=1)
-            return start, start.date(), f"{name} ({NO_DATE})"
-    return None, kept.date(), ""
+    read = [(n, m) for n, m in _times(record, kinds, columns) if m[0] in ("full", "date", "clock")]
+    if not read:
+        return None, None, kept.date(), ""
+    name, (how, moment, day, clock) = read[0]
+    end_how, end_moment, _, end_clock = read[1][1] if len(read) > 1 else ("", None, None, None)
+    if how == "full":
+        end = end_moment if end_how == "full" else None
+        if end is None and end_how == "clock":
+            end = moment.replace(hour=end_clock[0], minute=end_clock[1])
+            if end < moment:
+                end += timedelta(days=1)
+        return moment, end, moment.date(), name
+    if how == "date":
+        return None, None, day, name
+    start = kept.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
+    end = None
+    if end_how == "clock":
+        end = start.replace(hour=end_clock[0], minute=end_clock[1])
+        if end < start:
+            end += timedelta(days=1)
+    for _ in range(3):
+        if (end or start) <= kept + timedelta(minutes=30):
+            break
+        start -= timedelta(days=1)
+        end = end - timedelta(days=1) if end else None
+    return start, end, start.date(), f"{name} ({NO_DATE})"
+
+
+def trip_start(record: Dict[str, Any], kinds: Dict[str, str],
+               columns: List[str]) -> Tuple[Optional[datetime], date, str]:
+    """When a run started — ``(start, day, where that came from)``. See trip_span."""
+    start, _, day, source = trip_span(record, kinds, columns)
+    return start, day, source
 
 
 def day_of(record: Dict[str, Any], kinds: Dict[str, str],
@@ -183,6 +222,10 @@ def summarise(records: List[Dict[str, Any]], declaration: List[fields.Field],
     """Every week and month in the log, newest first, and the whole of it."""
     how = plan(declaration, kinds, columns)
     today = today or datetime.fromtimestamp(time.time()).date()
+    # A run saved twice is one run: counting both put 225 miles and $289 into
+    # a real week twice.
+    dropped = duplicates(records, declaration, kinds, columns)
+    records = [r for r in records if r["id"] not in dropped]
     weeks: Dict[date, List[Dict[str, Any]]] = {}
     months: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
     dated_by = ""
@@ -222,7 +265,9 @@ def week_of(record: Dict[str, Any], records: List[Dict[str, Any]],
         return None
     today = today or datetime.fromtimestamp(time.time()).date()
     start = _week(day_of(record, kinds, columns)[0])
-    same = [r for r in records if _week(day_of(r, kinds, columns)[0]) == start]
+    dropped = duplicates(records, declaration, kinds, columns)
+    same = [r for r in records if _week(day_of(r, kinds, columns)[0]) == start
+            and r["id"] not in dropped]
     if record["id"] not in {r["id"] for r in same}:
         same.append(record)
     label = ("This week" if start == _week(today)
@@ -322,6 +367,40 @@ def _when(moment: datetime) -> str:
     return f"{moment.day} {moment:%b} {moment:%H:%M}"
 
 
+def _quality(record: Dict[str, Any], kinds: Dict[str, str], columns: List[str]) -> int:
+    """How much of a run reads cleanly — to pick which of two copies to keep."""
+    good = sum(1 for _, m in _times(record, kinds, columns) if m[0] in ("full", "date", "clock"))
+    return good * 10 + sum(1 for v in record["fields"].values() if str(v).strip())
+
+
+def duplicates(records: List[Dict[str, Any]], declaration: List[fields.Field],
+               kinds: Dict[str, str], columns: List[str]) -> Dict[str, str]:
+    """Runs saved twice, by the id of the copy to leave out → the id kept.
+
+    Two runs can't share both odometer readings. Of the two, the one that
+    reads worse is the duplicate — in a real log, the second copy had
+    "Full Self-Driving Comp" where its start time should be.
+    """
+    out: Dict[str, str] = {}
+    for start_col, end_col in _odometers(declaration, kinds, columns):
+        seen: Dict[Tuple[float, float], Dict[str, Any]] = {}
+        for record in sorted(records, key=lambda r: r.get("created_at") or 0):
+            span = _span(record, start_col, end_col)
+            if not span or span[1] <= span[0]:
+                continue
+            key = (span[0], span[1])
+            other = seen.get(key)
+            if other is None:
+                seen[key] = record
+                continue
+            keep, drop = (other, record) if _quality(other, kinds, columns) >= \
+                _quality(record, kinds, columns) else (record, other)
+            out[drop["id"]] = keep["id"]
+            seen[key] = keep
+        break
+    return out
+
+
 def date_checks(records: List[Dict[str, Any]], declaration: List[fields.Field],
                 kinds: Dict[str, str], columns: List[str]) -> Dict[str, List[Dict[str, str]]]:
     """What looks wrong with each run's date, by record id, as
@@ -338,26 +417,57 @@ def date_checks(records: List[Dict[str, Any]], declaration: List[fields.Field],
     """
     out: Dict[str, List[Dict[str, str]]] = {}
     starts: Dict[str, Optional[datetime]] = {}
+    spans: Dict[str, Tuple[datetime, datetime]] = {}
+    by_id = {r["id"]: r for r in records}
+    dropped = duplicates(records, declaration, kinds, columns)
     for record in records:
-        start, day, source = trip_start(record, kinds, columns)
-        starts[record["id"]] = start if source and NO_DATE not in source else None
+        start, end, day, source = trip_span(record, kinds, columns)
+        guessed = NO_DATE in source
+        starts[record["id"]] = start if source and not guessed else None
+        if start is not None and end is not None and end > start:
+            spans[record["id"]] = (start, end)
         kept = datetime.fromtimestamp(float(record.get("created_at") or 0))
         notes: List[Dict[str, str]] = []
-        if start is not None and NO_DATE not in source and start > kept + timedelta(minutes=30):
+        if record["id"] in dropped:
+            twin = by_id[dropped[record["id"]]]
+            twin_day = day_of(twin, kinds, columns)[0]
+            notes.append({"level": "error",
+                          "text": f"Same odometer readings as the {twin_day.day} {twin_day:%b} "
+                                  "record — saved twice. Left out of the totals; delete it with ×"})
+        for name, (how, *_rest) in _times(record, kinds, columns):
+            if how == "bad":
+                value = str(record["fields"].get(name, ""))[:40]
+                notes.append({"level": "error",
+                              "text": f"{name} “{value}” isn't a time — the model read the "
+                                      "wrong part of the screen. Type the real time in"})
+        if start is not None and not guessed and start > kept + timedelta(minutes=30):
             notes.append({"level": "error",
                           "text": f"Starts {_when(start)}, after it was kept ({_when(kept)}) — "
                                   "the date is probably wrong"})
-        if NO_DATE in source:
+        elif end is not None and not guessed and end > kept + timedelta(minutes=30):
+            notes.append({"level": "error",
+                          "text": f"Ends {_when(end)}, after it was kept ({_when(kept)}) — "
+                                  "the date is probably wrong"})
+        if guessed:
             notes.append({"level": "note",
                           "text": f"Start time has no date, so it is counted on {day.day} "
                                   f"{day:%b} from when it was kept — add the date to be sure"})
         if notes:
             out[record["id"]] = notes
+    # Two runs can't overlap in time: one of the two dates is wrong.
+    ordered_spans = sorted(((s_, e_, rid) for rid, (s_, e_) in spans.items() if rid not in dropped),
+                           key=lambda item: item[0])
+    for (s1, e1, a_id), (s2, e2, b_id) in zip(ordered_spans, ordered_spans[1:]):
+        if s2 < e1 - timedelta(minutes=10):
+            out.setdefault(b_id, []).append({
+                "level": "error",
+                "text": f"Overlaps the {_when(s1)}–{e1:%H:%M} run — one of the two dates "
+                        "is wrong"})
     for start_col, end_col in _odometers(declaration, kinds, columns):
         ordered = []
         for record in records:
             span = _span(record, start_col, end_col)
-            if span and starts.get(record["id"]):
+            if span and starts.get(record["id"]) and record["id"] not in dropped:
                 ordered.append((span[0], span[1], starts[record["id"]], record))
         ordered.sort(key=lambda item: item[0])
         for before, after in zip(ordered, ordered[1:]):
